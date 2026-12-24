@@ -1,0 +1,6 @@
+/target
+/typometer*.csv
+/typometer*.json
+/.idea/
+/.vscode/
+.DS_Store

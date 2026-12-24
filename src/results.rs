@@ -1,0 +1,239 @@
+use crate::vision::Roi;
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Ok,
+    Timeout,
+    InputError,
+    CaptureError,
+    Interrupted,
+    Unrecognized,
+}
+
+#[derive(Serialize)]
+pub struct Sample {
+    pub sample_index: usize,
+    pub batch_index: usize,
+    pub warmup: bool,
+    pub status: Status,
+    pub send_ns: Option<u64>,
+    pub seen_ns: Option<u64>,
+    pub latency_ns: Option<u64>,
+    pub last_blank_ns: Option<u64>,
+    pub capture_read_ns: Option<u64>,
+    pub capture_gap_ns: Option<u64>,
+    pub interval_ns: Option<u64>,
+    pub dropped_frames: Option<u64>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Summary {
+    pub valid: usize,
+    pub failed: usize,
+    pub failure_rate: Option<f64>,
+    pub min_ms: Option<f64>,
+    pub mean_ms: Option<f64>,
+    pub median_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+}
+
+impl Summary {
+    pub fn compute(samples: &[Sample]) -> Self {
+        let mut latencies: Vec<u64> = samples
+            .iter()
+            .filter(|sample| !sample.warmup && sample.status == Status::Ok)
+            .filter_map(|sample| sample.latency_ns)
+            .collect();
+        latencies.sort_unstable();
+        let count = samples.iter().filter(|sample| !sample.warmup).count();
+        let valid = latencies.len();
+        let failed = count - valid;
+        let ms = |value: u64| value as f64 / 1_000_000.0;
+        Self {
+            valid,
+            failed,
+            failure_rate: (count != 0).then(|| failed as f64 / count as f64),
+            min_ms: latencies.first().copied().map(ms),
+            mean_ms: (valid != 0)
+                .then(|| latencies.iter().map(|&value| ms(value)).sum::<f64>() / valid as f64),
+            median_ms: (valid != 0)
+                .then(|| (ms(latencies[(valid - 1) / 2]) + ms(latencies[valid / 2])) / 2.0),
+            p95_ms: (valid != 0).then(|| ms(latencies[(valid * 95).div_ceil(100) - 1])),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct Metadata<'a> {
+    pub schema_version: u32,
+    pub platform: &'static str,
+    pub desktop: Option<String>,
+    pub capture_backend: &'static str,
+    pub input_backend: Option<&'static str>,
+    pub time_basis: &'static str,
+    pub requested_samples: usize,
+    pub requested_warmup: usize,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub batch_size: usize,
+    pub roi: Option<Roi>,
+    pub requested_roi: Option<Roi>,
+    pub error: Option<&'a str>,
+    pub summary: &'a Summary,
+}
+
+pub struct Output {
+    csv: File,
+    json: File,
+    csv_path: PathBuf,
+}
+
+impl Output {
+    pub fn create(path: &Path) -> Result<Self> {
+        ensure!(
+            path.extension().is_some_and(|extension| extension == "csv"),
+            "output filename must end in .csv"
+        );
+        let stem = path
+            .file_stem()
+            .context("output filename is missing a stem")?;
+        let open = |name: &Path| OpenOptions::new().create_new(true).write(true).open(name);
+        for suffix in 0..10_000 {
+            let csv_path = if suffix == 0 {
+                path.to_owned()
+            } else {
+                let mut name = stem.to_os_string();
+                name.push(format!("-{suffix}.csv"));
+                path.with_file_name(name)
+            };
+            let json_path = csv_path.with_extension("json");
+            let csv = match open(&csv_path) {
+                Ok(csv) => csv,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("create {}", csv_path.display()));
+                }
+            };
+            match open(&json_path) {
+                Ok(json) => {
+                    return Ok(Self {
+                        csv,
+                        json,
+                        csv_path,
+                    });
+                }
+                Err(error) => {
+                    drop(csv);
+                    fs::remove_file(&csv_path)
+                        .with_context(|| format!("remove unused {}", csv_path.display()))?;
+                    if error.kind() != ErrorKind::AlreadyExists {
+                        return Err(error)
+                            .with_context(|| format!("create {}", json_path.display()));
+                    }
+                }
+            }
+        }
+        anyhow::bail!(
+            "could not find an available output filename for {}",
+            path.display()
+        )
+    }
+
+    pub fn csv_path(&self) -> &Path {
+        &self.csv_path
+    }
+
+    pub fn write(self, samples: &[Sample], metadata: &Metadata<'_>) -> Result<()> {
+        let mut writer = csv::WriterBuilder::new()
+            .has_headers(false)
+            .from_writer(self.csv);
+        writer.write_record([
+            "sample_index",
+            "batch_index",
+            "warmup",
+            "status",
+            "send_ns",
+            "seen_ns",
+            "latency_ns",
+            "last_blank_ns",
+            "capture_read_ns",
+            "capture_gap_ns",
+            "interval_ns",
+            "dropped_frames",
+        ])?;
+        for sample in samples {
+            writer.serialize(sample)?;
+        }
+        writer.flush()?;
+        serde_json::to_writer_pretty(self.json, metadata)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chooses_a_free_pair_when_either_output_file_exists() -> Result<()> {
+        let directory = std::env::current_dir()?.join("target").join(format!(
+            "output-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory)?;
+        let csv = directory.join("results.csv");
+        let json = directory.join("results-1.json");
+        fs::write(&csv, "existing CSV")?;
+        fs::write(&json, "existing JSON")?;
+        let first = Output::create(&csv)?;
+        let second = Output::create(&csv)?;
+        assert_eq!(first.csv_path, directory.join("results-2.csv"));
+        assert_eq!(second.csv_path, directory.join("results-3.csv"));
+        assert_eq!(fs::read_to_string(csv)?, "existing CSV");
+        assert_eq!(fs::read_to_string(json)?, "existing JSON");
+        assert!(!directory.join("results-1.csv").exists());
+        drop((first, second));
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn excludes_warmup_and_failed_samples_from_latency_statistics() {
+        let sample = |status, latency_ns, warmup| Sample {
+            sample_index: 1,
+            batch_index: 1,
+            warmup,
+            status,
+            send_ns: None,
+            seen_ns: None,
+            latency_ns,
+            last_blank_ns: None,
+            capture_read_ns: None,
+            capture_gap_ns: None,
+            interval_ns: None,
+            dropped_frames: None,
+        };
+        let result = Summary::compute(&[
+            sample(Status::Ok, Some(1_000_000), false),
+            sample(Status::Ok, Some(9_000_000), false),
+            sample(Status::Ok, Some(30_000_000), true),
+            sample(Status::Timeout, None, false),
+        ]);
+        assert_eq!(result.valid, 2);
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.failure_rate, Some(1.0 / 3.0));
+        assert_eq!(result.median_ms, Some(5.0));
+        assert_eq!(result.p95_ms, Some(9.0));
+    }
+}
