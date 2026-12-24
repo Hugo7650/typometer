@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Package Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential clang libclang-dev libfontconfig1-dev \
+            libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-dev pkg-config
+      - name: Build GUI binary
+        run: cargo build --locked --release --features gui
+      - name: Package source and binary
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          package="typometer-${version}-linux-x86_64"
+          mkdir -p "dist/${package}"
+          cp target/release/typometer Cargo.toml Cargo.lock README.md "dist/${package}/"
+          cp -R src "dist/${package}/src"
+          tar -czf "dist/${package}.tar.gz" -C dist "${package}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Package Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build GUI binary
+        run: cargo build --locked --release --features gui
+      - name: Package source and binary
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $package = "typometer-$version-windows-x64"
+          New-Item -ItemType Directory -Path "dist/$package/src" -Force | Out-Null
+          Copy-Item target/release/typometer.exe, Cargo.toml, Cargo.lock, README.md "dist/$package/"
+          Copy-Item -Recurse src/* "dist/$package/src/"
+          Compress-Archive -Path "dist/$package/*" -DestinationPath "dist/$package.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/linux-release/*.tar.gz
+            dist/windows-release/*.zip
