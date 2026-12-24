@@ -40,13 +40,13 @@ struct Reader {
 
 fn capture(fd: OwnedFd, node: u32, source: FrameSource) -> Result<()> {
     pw::init();
-    let main_loop = pw::main_loop::MainLoop::new(None)?;
-    let context = pw::context::Context::new(&main_loop)?;
+    let main_loop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&main_loop, None)?;
     let core = context
-        .connect_fd(fd, None)
+        .connect_fd_rc(fd, None)
         .context("connect to authorized PipeWire remote")?;
-    let stream = pw::stream::Stream::new(
-        &core,
+    let stream = pw::stream::StreamRc::new(
+        core,
         "typometer-capture",
         properties! {
             *pw::keys::MEDIA_TYPE => "Video",
