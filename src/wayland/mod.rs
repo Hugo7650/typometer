@@ -268,14 +268,6 @@ pub const PLATFORM: &str = "wayland";
 pub const CAPTURE_BACKEND: &str = "pipewire";
 pub const TIME_BASIS: &str = "monotonic/pipewire-frame-ready";
 
-pub fn initialize() -> Result<()> {
-    Ok(())
-}
-
-pub fn desktop() -> Option<String> {
-    std::env::var("XDG_CURRENT_DESKTOP").ok()
-}
-
 pub async fn measure(
     roi: Option<Roi>,
     settings: &benchmark::Settings,
@@ -355,7 +347,7 @@ pub async fn probe(duration: Option<Duration>) -> Result<Arc<Frame>> {
         let mut capture = capture::start(fd, stream.pipe_wire_node_id(), None)?;
         let (_, frame) = capture.frame(None, Duration::from_secs(5)).await?;
         if let Some(duration) = duration {
-            capture::trace(&mut capture, duration).await?;
+            crate::capture::trace(&mut capture, duration, true).await?;
         }
         Ok(frame)
     }

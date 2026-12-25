@@ -16,7 +16,6 @@ pub enum Progress {
     Calibrating,
     Measuring,
     Sample(u64),
-    #[cfg(windows)]
     ProgramName(String),
     CaptureRates(CaptureRates),
     Cleaning,

@@ -8,7 +8,9 @@ use std::{
 };
 use tokio::sync::watch;
 
-const FRAME_HISTORY: usize = 24;
+pub(crate) const MEASUREMENT_POLL_INTERVAL: Duration = Duration::from_micros(500);
+// Keep at least 128 ms of ordered history at the fastest polling rate.
+const FRAME_HISTORY: usize = 256;
 const CAPTURE_RATE_WINDOW: usize = 120;
 
 #[derive(Default)]
@@ -45,8 +47,14 @@ pub struct FrameSource {
 }
 
 impl FrameSource {
+    #[cfg(any(target_os = "linux", test))]
     pub fn roi(&self) -> Option<Roi> {
         self.state.lock().unwrap().roi
+    }
+
+    pub fn region(&self) -> (Option<Roi>, bool) {
+        let state = self.state.lock().unwrap();
+        (state.roi, state.calibrated)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -237,6 +245,95 @@ impl Drop for Capture {
             let _ = worker.join();
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn trace(capture: &mut Capture, duration: Duration, pipewire: bool) -> Result<()> {
+    // Keep the negotiated monitor stream and copy only a pixel for the timing probe.
+    capture.narrow(Roi {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    })?;
+    let (mut sequence, first) = capture.frame(None, Duration::ZERO).await?;
+    let deadline = tokio::time::Instant::now() + duration;
+    let mut observed = Vec::new();
+    let mut source_gaps = Vec::new();
+    let mut pts_to_dequeue = Vec::new();
+    let mut reads = Vec::new();
+    let mut dropped = first.dropped;
+
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let (index, frame) = match capture.frame(Some(sequence), left).await {
+            Ok(frame) => frame,
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.is::<tokio::time::error::Elapsed>()) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error).context("observe captured frames"),
+        };
+        if frame.at > deadline.into_std() {
+            break;
+        }
+        sequence = index;
+        dropped = frame.dropped;
+        reads.push(frame.read_ns as f64 / 1_000_000.0);
+        if let Some(gap) = frame.gap_ns {
+            observed.push(gap as f64 / 1_000_000.0);
+        }
+        if let Some(timing) = frame.source_timing {
+            if let Some(gap) = timing.gap_ns {
+                source_gaps.push(gap as f64 / 1_000_000.0);
+            }
+            pts_to_dequeue.push(
+                timing.dequeue_monotonic_ns.saturating_sub(timing.pts_ns) as f64 / 1_000_000.0,
+            );
+        }
+    }
+
+    println!(
+        "Received {} frames in {:.1} s ({:.1} FPS)",
+        observed.len(),
+        duration.as_secs_f64(),
+        observed.len() as f64 / duration.as_secs_f64()
+    );
+    print_timing("Frame-ready intervals", &mut observed);
+    print_timing("Frame read", &mut reads);
+    if pipewire {
+        println!(
+            "PipeWire sequence gaps or invalid frames: {}",
+            dropped.saturating_sub(first.dropped)
+        );
+        print_timing("PipeWire source PTS intervals", &mut source_gaps);
+        print_timing(
+            "Dequeue clock minus source PTS (same clock required)",
+            &mut pts_to_dequeue,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn print_timing(label: &str, values: &mut [f64]) {
+    if values.is_empty() {
+        println!("{label}: unavailable");
+        return;
+    }
+    values.sort_by(f64::total_cmp);
+    let average = values.iter().sum::<f64>() / values.len() as f64;
+    let p95 = values[(values.len() * 95).div_ceil(100) - 1];
+    println!(
+        "{label}: mean {average:.2} ms, P95 {p95:.2} ms ({} readings)",
+        values.len()
+    );
 }
 
 pub fn luma(red: u8, green: u8, blue: u8) -> u8 {

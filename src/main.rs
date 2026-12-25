@@ -13,13 +13,16 @@ mod vision;
 mod wayland;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+mod x11;
 
 #[cfg(target_os = "linux")]
-use wayland as platform;
+#[path = "linux.rs"]
+mod platform;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(not(any(target_os = "linux", windows)))]
-compile_error!("Typometer supports Linux Wayland and Windows");
+compile_error!("Typometer supports Linux and Windows");
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -68,7 +71,7 @@ enum Command {
     Probe {
         #[arg(long)]
         snapshot: Option<PathBuf>,
-        /// Observe Wayland capture timing for this many seconds after the first frame.
+        /// Observe capture timing for this many seconds after the first frame.
         #[cfg(target_os = "linux")]
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
         seconds: Option<u64>,

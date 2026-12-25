@@ -42,13 +42,14 @@ pub async fn run(
         Err(error) => (None, Err(error)),
     };
     let summary = Summary::compute(&samples);
+    let (platform_name, capture_backend, time_basis) = platform::capture_metadata();
     let mut metadata = Metadata {
         schema_version: 3,
-        platform: platform::PLATFORM,
+        platform: platform_name,
         desktop: platform::desktop(),
-        capture_backend: platform::CAPTURE_BACKEND,
+        capture_backend,
         input_backend: backend,
-        time_basis: platform::TIME_BASIS,
+        time_basis,
         requested_samples: settings.count,
         requested_warmup: settings.warmup,
         interval_ms: settings.interval.as_millis() as u64,

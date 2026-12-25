@@ -9,7 +9,7 @@ use pipewire::{
     properties::properties,
     spa::{
         self,
-        pod::{Pod, Value},
+        pod::{ChoiceValue, Pod, Property, PropertyFlags, Value},
     },
 };
 use rustix::{
@@ -24,6 +24,7 @@ use spa::param::{
     format::FormatProperties,
     video::{VideoFormat, VideoInfoRaw},
 };
+use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -39,89 +40,6 @@ pub fn start(fd: OwnedFd, node: u32, roi: Option<Roi>) -> Result<Capture> {
     Capture::start("typometer-pipewire", roi, move |source| {
         capture(fd, node, source)
     })
-}
-
-pub(super) async fn trace(capture: &mut Capture, duration: Duration) -> Result<()> {
-    // Keep the negotiated monitor stream and copy only a pixel for the timing probe.
-    capture.narrow(Roi {
-        x: 0,
-        y: 0,
-        width: 1,
-        height: 1,
-    })?;
-    let (mut sequence, first) = capture.frame(None, Duration::ZERO).await?;
-    let deadline = tokio::time::Instant::now() + duration;
-    let mut observed = Vec::new();
-    let mut source_gaps = Vec::new();
-    let mut pts_to_dequeue = Vec::new();
-    let mut reads = Vec::new();
-    let start_dropped = first.dropped;
-    let mut dropped = start_dropped;
-
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        let (index, frame) = match capture.frame(Some(sequence), left).await {
-            Ok(frame) => frame,
-            Err(error)
-                if error
-                    .chain()
-                    .any(|cause| cause.is::<tokio::time::error::Elapsed>()) =>
-            {
-                break;
-            }
-            Err(error) => return Err(error).context("observe PipeWire frames"),
-        };
-        if frame.at > deadline.into_std() {
-            break;
-        }
-        sequence = index;
-        dropped = frame.dropped;
-        reads.push(frame.read_ns as f64 / 1_000_000.0);
-        if let Some(gap) = frame.gap_ns {
-            observed.push(gap as f64 / 1_000_000.0);
-        }
-        if let Some(timing) = frame.source_timing {
-            if let Some(gap) = timing.gap_ns {
-                source_gaps.push(gap as f64 / 1_000_000.0);
-            }
-            pts_to_dequeue.push(
-                timing.dequeue_monotonic_ns.saturating_sub(timing.pts_ns) as f64 / 1_000_000.0,
-            );
-        }
-    }
-
-    println!(
-        "Received {} frames in {:.1} s ({:.1} FPS, {} sequence gaps or invalid frames)",
-        observed.len(),
-        duration.as_secs_f64(),
-        observed.len() as f64 / duration.as_secs_f64(),
-        dropped.saturating_sub(start_dropped)
-    );
-    print_timing("Frame-ready intervals", &mut observed);
-    print_timing("PipeWire source PTS intervals", &mut source_gaps);
-    print_timing("Frame read, including DMA-BUF synchronization", &mut reads);
-    print_timing(
-        "Dequeue clock minus source PTS (same clock required)",
-        &mut pts_to_dequeue,
-    );
-    Ok(())
-}
-
-fn print_timing(label: &str, values: &mut [f64]) {
-    if values.is_empty() {
-        println!("{label}: unavailable");
-        return;
-    }
-    values.sort_by(f64::total_cmp);
-    let average = values.iter().sum::<f64>() / values.len() as f64;
-    let p95 = values[(values.len() * 95).div_ceil(100) - 1];
-    println!(
-        "{label}: mean {average:.2} ms, P95 {p95:.2} ms ({} readings)",
-        values.len()
-    );
 }
 
 #[derive(Default)]
@@ -187,6 +105,7 @@ fn capture_stream(
             *pw::keys::MEDIA_TYPE => "Video",
             *pw::keys::MEDIA_CATEGORY => "Capture",
             *pw::keys::MEDIA_ROLE => "Screen",
+            *pw::keys::NODE_LATENCY => "128/48000",
         },
     )?;
 
@@ -396,11 +315,9 @@ fn capture_stream(
             }
         )
     );
-    let fallback = serialize(format.clone())?;
-    let mut formats = vec![pod(&fallback)?];
-    let preferred;
+    let mut formats = Vec::new();
     if prefer_dmabuf {
-        let mut format = format;
+        let mut format = format.clone();
         format.properties.push(spa::pod::Property {
             key: FormatProperties::VideoModifier.as_raw(),
             flags: spa::pod::PropertyFlags::from_bits_retain(
@@ -414,9 +331,13 @@ fn capture_stream(
                 },
             ))),
         });
-        preferred = serialize(format)?;
-        formats.insert(0, pod(&preferred)?);
+        push_format_options(&mut formats, format)?;
     }
+    push_format_options(&mut formats, format)?;
+    let mut formats = formats
+        .iter()
+        .map(|bytes| pod(bytes))
+        .collect::<Result<Vec<_>>>()?;
     stream.connect(
         spa::utils::Direction::Input,
         Some(node),
@@ -433,6 +354,44 @@ fn capture_stream(
             anyhow::bail!("timed out waiting for the first PipeWire frame");
         }
     }
+    Ok(())
+}
+
+fn push_format_options(formats: &mut Vec<Vec<u8>>, format: spa::pod::Object) -> Result<()> {
+    // SPA picks the first compatible enum value when a compositor offers a range.
+    // Keep the compositor's defaults available when no high-refresh value matches.
+    let rates = [
+        1000, 960, 750, 600, 540, 500, 480, 400, 360, 300, 280, 270, 260, 240, 200, 180, 165, 160,
+        144, 120,
+    ];
+    let mut fast = format.clone();
+    fast.properties.push(Property {
+        key: FormatProperties::VideoMaxFramerate.as_raw(),
+        flags: PropertyFlags::from_bits_retain(spa::sys::SPA_POD_PROP_FLAG_DROP),
+        value: Value::Choice(ChoiceValue::Fraction(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Enum {
+                default: Fraction {
+                    num: rates[0],
+                    denom: 1,
+                },
+                alternatives: rates
+                    .into_iter()
+                    .flat_map(|num| {
+                        [
+                            Fraction { num, denom: 1 },
+                            Fraction {
+                                num: num * 1000,
+                                denom: 1001,
+                            },
+                        ]
+                    })
+                    .collect(),
+            },
+        ))),
+    });
+    formats.push(serialize(fast)?);
+    formats.push(serialize(format)?);
     Ok(())
 }
 

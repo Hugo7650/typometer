@@ -39,6 +39,14 @@ pub const PLATFORM: &str = "windows";
 pub const CAPTURE_BACKEND: &str = "gdi";
 pub const TIME_BASIS: &str = "monotonic/gdi-capture-complete";
 
+pub fn can_detect_program_name() -> bool {
+    true
+}
+
+pub fn capture_metadata() -> (&'static str, &'static str, &'static str) {
+    (PLATFORM, CAPTURE_BACKEND, TIME_BASIS)
+}
+
 pub fn initialize() -> Result<()> {
     // SAFETY: called before any Windows display coordinates are queried.
     unsafe {

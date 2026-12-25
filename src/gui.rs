@@ -276,7 +276,6 @@ impl Dashboard {
             Progress::Measuring => self.phase = Phase::Measuring,
             Progress::Cleaning => self.phase = Phase::Cleaning,
             Progress::Sample(nanoseconds) => self.latencies.push(nanoseconds),
-            #[cfg(windows)]
             Progress::ProgramName(name) => {
                 if self.auto_detect_name_for_run {
                     self.program_name = name;
@@ -466,6 +465,57 @@ impl Dashboard {
             });
             changed
         })
+    }
+
+    fn measurement_status(&mut self, ui: &mut Ui<'_>) {
+        ui.card().children(|ui| {
+            ui.column().gap(4).children(|ui| {
+                ui.heading(self.phase.label()).w_fill();
+                let message = if let Some(seconds) = self.phase.countdown() {
+                    format!("{seconds} s remaining")
+                } else if self.running {
+                    format!("{} / {} samples", self.latencies.len(), self.count)
+                } else {
+                    self.selected_run
+                        .and_then(|index| self.history.get(index))
+                        .map_or_else(
+                            || format!("{} samples planned", self.count),
+                            |run| {
+                                format!(
+                                    "{} valid · {} failed",
+                                    run.summary.valid, run.summary.failed
+                                )
+                            },
+                        )
+                };
+                ui.text(message).muted();
+            });
+            if self.running {
+                let can_cancel = self.cancel.is_some();
+                let label = if can_cancel { "Cancel" } else { "Stopping…" };
+                if ui
+                    .button(label)
+                    .w_fill()
+                    .danger()
+                    .disabled(!can_cancel)
+                    .clicked()
+                {
+                    self.stop();
+                }
+            } else if ui
+                .button("Start measurement")
+                .w_fill()
+                .primary()
+                .disabled(
+                    self.choosing_path
+                        || self.choosing_diagnostic_path
+                        || self.diagnostic_export.is_some(),
+                )
+                .clicked()
+            {
+                self.start(ui);
+            }
+        });
     }
 
     fn summary_card(&self, ui: &mut Ui<'_>, label: &str, value: Option<f64>) {
@@ -766,78 +816,37 @@ impl App for Dashboard {
         self.read_file_dialog(ui);
         self.read_diagnostic_dialog(ui);
 
-        ui.column().fill().p(22).gap(12).children(|ui| {
-            ui.card().w_fill().children(|ui| {
-                ui.row().w_fill().items_center().gap(10).children(|ui| {
-                    ui.column().gap(4).children(|ui| {
-                        ui.heading(self.phase.label());
-                        if let Some(seconds) = self.phase.countdown() {
-                            ui.text(format!("Switch to the editor · {seconds}s")).muted();
-                        } else if self.running {
-                            ui.text(format!("{} / {} samples", self.latencies.len(), self.count))
-                                .muted();
-                        } else {
-                            let selected_metrics = self
-                                .selected_run
-                                .and_then(|index| self.history.get(index))
-                                .map(|run| run.summary);
-                            let message = selected_metrics.map_or_else(
-                                || format!("{} samples planned", self.count),
-                                |metrics| {
-                                    format!("{} valid · {} failed", metrics.valid, metrics.failed)
-                                },
-                            );
-                            ui.text(message).muted();
-                        }
-                    });
-                    ui.spacer();
-                    if self.running {
-                        let can_cancel = self.cancel.is_some();
-                        let label = if can_cancel { "Cancel" } else { "Stopping…" };
-                        if ui.button(label).danger().disabled(!can_cancel).clicked() {
-                            self.stop();
-                        }
-                    } else if ui.button("Start measurement").primary()
-                        .disabled(self.choosing_path || self.choosing_diagnostic_path || self.diagnostic_export.is_some())
-                        .clicked() {
-                        self.start(ui);
-                    }
-                });
-            });
-
-            ui.scroll()
-                .w_fill()
-                .h_fill()
-                .scrollbar(Scrollbar::Scroll)
-                .children(|ui| {
-            ui.row().w_fill().gap(16).children(|ui| {
-                ui.column().w(272).gap(14).children(|ui| {
+        ui.row().fill().p(22).gap(16).items_start().children(|ui| {
+            ui.column().w(272).h_fill().gap(14).children(|ui| {
+                self.measurement_status(ui);
+                ui.scroll().w_fill().h_fill().gap(14).scrollbar(Scrollbar::Scroll).children(|ui| {
                     ui.card().w_fill().children(|ui| {
                         ui.heading("Measurement");
                         ui.text("Program name").muted().text_sm();
+                        let can_detect_name = platform::can_detect_program_name();
+                        let placeholder = if can_detect_name {
+                            "Auto-detect or enter a name"
+                        } else {
+                            "Enter an application name"
+                        };
                         let name_changed = ui
                             .text_input(&mut self.program_name)
-                            .placeholder("Auto-detect or enter a name")
+                            .placeholder(placeholder)
                             .disabled(self.running)
                             .response()
                             .changed();
                         if name_changed {
                             self.custom_program_name = !self.program_name.trim().is_empty();
                         }
-                        if cfg!(windows) {
-                            if ui
+                        if can_detect_name
+                            && ui
                                 .button("Auto-detect")
                                 .small()
                                 .disabled(self.running)
                                 .clicked()
-                            {
-                                self.program_name.clear();
-                                self.custom_program_name = false;
-                            }
-                        } else {
-                            ui.text("Enter the application name manually on Linux.")
-                                .muted()
-                                .text_sm();
+                        {
+                            self.program_name.clear();
+                            self.custom_program_name = false;
                         }
                         if let Some(value) = Self::preference(
                             ui,
@@ -923,65 +932,64 @@ impl App for Dashboard {
                         });
                     }
                 });
+            });
 
-                ui.column().w_fill().gap(14).children(|ui| {
-                    ui.row().w_fill().gap(10).children(|ui| {
-                        let selected_metrics = (!self.running)
-                            .then(|| self.selected_run.and_then(|index| self.history.get(index)))
-                            .flatten()
-                            .map(|run| run.summary);
-                        let report_metrics = self.report.as_ref().map(|report| report.summary);
-                        let metrics = selected_metrics.or(report_metrics);
-                        self.summary_card(ui, "Median", metrics.and_then(|m| m.median_ms));
-                        self.summary_card(ui, "P95", metrics.and_then(|m| m.p95_ms));
-                        self.summary_card(ui, "Mean", metrics.and_then(|m| m.mean_ms));
-                    });
+            ui.scroll().w_fill().h_fill().gap(14).scrollbar(Scrollbar::Scroll).children(|ui| {
+                ui.row().w_fill().gap(10).children(|ui| {
+                    let selected_metrics = (!self.running)
+                        .then(|| self.selected_run.and_then(|index| self.history.get(index)))
+                        .flatten()
+                        .map(|run| run.summary);
+                    let report_metrics = self.report.as_ref().map(|report| report.summary);
+                    let metrics = selected_metrics.or(report_metrics);
+                    self.summary_card(ui, "Median", metrics.and_then(|m| m.median_ms));
+                    self.summary_card(ui, "P95", metrics.and_then(|m| m.p95_ms));
+                    self.summary_card(ui, "Mean", metrics.and_then(|m| m.mean_ms));
+                });
 
-                    ui.card().w_fill().children(|ui| {
-                        ui.heading("Latency by sample");
-                        self.latency_chart(ui);
-                        ui.text("Time from key submission to first captured period.")
-                            .muted()
-                            .text_sm();
-                    });
+                ui.card().w_fill().children(|ui| {
+                    ui.heading("Latency by sample");
+                    self.latency_chart(ui);
+                    ui.text("Time from key submission to first captured period.")
+                        .muted()
+                        .text_sm();
+                });
 
-                    ui.card().w_fill().children(|ui| {
-                        ui.heading("Recent measurements");
-                        if self.history.is_empty() {
-                            ui.text("Completed tests will appear here.").muted();
-                        } else {
-                            let columns = [
-                                TableColumn::new("Program"),
-                                TableColumn::new("Median").w(86),
-                                TableColumn::new("P95").w(86),
-                                TableColumn::new("Samples").w(86),
-                            ];
-                            let history = &self.history;
-                            ui.table(&columns, history.len())
-                                .h(148)
-                                .snap_end()
-                                .selected(&mut self.selected_run)
-                                .show(|row, index| {
-                                    let run = &history[index];
-                                    row.text(&run.program_name);
-                                    row.text(format_ms(run.summary.median_ms));
-                                    row.text(format_ms(run.summary.p95_ms));
-                                    row.text(format!(
-                                        "{} / {}",
-                                        run.summary.valid,
-                                        run.summary.valid + run.summary.failed
-                                    ));
-                                });
-                        }
-                    });
-
-                    if let Some(path) = self.report.as_ref().and_then(|r| r.csv.as_ref()) {
-                        ui.card().w_fill().children(|ui| {
-                            ui.text(format!("Saved {} and matching JSON", path.display()));
-                        });
+                ui.card().w_fill().children(|ui| {
+                    ui.heading("Recent measurements");
+                    if self.history.is_empty() {
+                        ui.text("Completed tests will appear here.").muted();
+                    } else {
+                        let columns = [
+                            TableColumn::new("Program"),
+                            TableColumn::new("Median").w(86),
+                            TableColumn::new("P95").w(86),
+                            TableColumn::new("Samples").w(86),
+                        ];
+                        let history = &self.history;
+                        ui.table(&columns, history.len())
+                            .h(148)
+                            .snap_end()
+                            .selected(&mut self.selected_run)
+                            .show(|row, index| {
+                                let run = &history[index];
+                                row.text(&run.program_name);
+                                row.text(format_ms(run.summary.median_ms));
+                                row.text(format_ms(run.summary.p95_ms));
+                                row.text(format!(
+                                    "{} / {}",
+                                    run.summary.valid,
+                                    run.summary.valid + run.summary.failed
+                                ));
+                            });
                     }
                 });
-            });
+
+                if let Some(path) = self.report.as_ref().and_then(|r| r.csv.as_ref()) {
+                    ui.card().w_fill().children(|ui| {
+                        ui.text(format!("Saved {} and matching JSON", path.display()));
+                    });
+                }
             });
         });
     }

@@ -33,5 +33,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             clang libclang-dev libfontconfig1-dev libpipewire-0.3-dev \
-            libspa-0.2-dev libxkbcommon-dev pkg-config
+            libspa-0.2-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb1 \
+            pkg-config xauth xvfb
       - run: cargo test --locked
+      - name: Smoke test X11 capture
+        if: runner.os == 'Linux'
+        env:
+          XDG_SESSION_TYPE: x11
+        run: |
+          cargo build --locked
+          snapshot="$(mktemp -d)/display.png"
+          xvfb-run -a -s '-screen 0 1024x768x24' \
+            target/debug/typometer probe --seconds 1 --snapshot "$snapshot"
+          test -s "$snapshot"

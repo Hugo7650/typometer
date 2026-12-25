@@ -1,6 +1,6 @@
 use super::Monitor;
 use crate::{
-    capture::{Capture, FrameSource, luma},
+    capture::{Capture, FrameSource, MEASUREMENT_POLL_INTERVAL, luma},
     ns,
     vision::{Frame, Roi},
 };
@@ -8,16 +8,24 @@ use anyhow::{Context, Result, ensure};
 use std::{
     io,
     mem::size_of,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{self, NonNull},
     time::{Duration, Instant},
 };
-use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
-    SRCCOPY, SelectObject,
+use windows_sys::Win32::{
+    Foundation::WAIT_OBJECT_0,
+    Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC,
+        HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+    },
+    System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+        SYNCHRONIZATION_SYNCHRONIZE, SetWaitableTimer, TIMER_MODIFY_STATE, WaitForSingleObject,
+    },
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(8);
+const CALIBRATION_INTERVAL: Duration = Duration::from_millis(4);
 
 pub(super) fn start(monitor: Monitor, roi: Option<Roi>) -> Result<Capture> {
     monitor.region(roi)?;
@@ -27,11 +35,12 @@ pub(super) fn start(monitor: Monitor, roi: Option<Roi>) -> Result<Capture> {
 fn capture(monitor: Monitor, source: FrameSource) -> Result<()> {
     let desktop = DesktopDc::open()?;
     let memory = MemoryDc::open(&desktop)?;
+    let timer = high_resolution_timer();
     let mut surface: Option<Surface> = None;
     let mut observed = None;
     while !source.is_closed() {
         let read_start = Instant::now();
-        let roi = source.roi();
+        let (roi, calibrated) = source.region();
         let region = monitor.region(roi)?;
         let (x, y) = monitor.origin(region)?;
         if surface
@@ -61,9 +70,56 @@ fn capture(monitor: Monitor, source: FrameSource) -> Result<()> {
                 source_timing: None,
             },
         );
-        std::thread::sleep(POLL_INTERVAL.saturating_sub(read_start.elapsed()));
+        let interval = if calibrated {
+            MEASUREMENT_POLL_INTERVAL
+        } else {
+            CALIBRATION_INTERVAL
+        };
+        let deadline = read_start + interval;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            || timer
+                .as_ref()
+                .is_some_and(|timer| wait_for_timer(timer, remaining))
+        {
+            continue;
+        }
+        if calibrated {
+            // Older Windows builds can overshoot sub-millisecond sleeps by a full clock tick.
+            while Instant::now() < deadline && !source.is_closed() {
+                std::thread::yield_now();
+            }
+        } else {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
     }
     Ok(())
+}
+
+fn high_resolution_timer() -> Option<OwnedHandle> {
+    // SAFETY: null attributes and name create a private, unnamed timer.
+    let timer = unsafe {
+        CreateWaitableTimerExW(
+            ptr::null(),
+            ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            SYNCHRONIZATION_SYNCHRONIZE | TIMER_MODIFY_STATE,
+        )
+    };
+    // SAFETY: a non-null return is a new handle owned by this worker.
+    (!timer.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(timer) })
+}
+
+fn wait_for_timer(timer: &OwnedHandle, remaining: Duration) -> bool {
+    // The capture intervals are at most 4 ms. Windows expects negative 100 ns
+    // units for a relative due time.
+    let due = -(remaining.as_nanos().div_ceil(100) as i64);
+    let timer = timer.as_raw_handle();
+    // SAFETY: the handle is live and due is valid for the call. No APC is installed.
+    unsafe {
+        SetWaitableTimer(timer, &due, 0, None, ptr::null(), 0) != 0
+            && WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0
+    }
 }
 
 struct DesktopDc(HDC);

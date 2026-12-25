@@ -20,9 +20,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             build-essential clang libclang-dev libfontconfig1-dev \
-            libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-dev pkg-config
+            libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-dev \
+            libxkbcommon-x11-0 libxcb1 pkg-config xauth xvfb
       - name: Build Typometer
         run: cargo build --locked --release
+      - name: Smoke test X11 capture in the release binary
+        env:
+          XDG_SESSION_TYPE: x11
+        run: xvfb-run -a -s '-screen 0 1024x768x24' target/release/typometer probe
       - name: Package source and binary
         shell: bash
         run: |
