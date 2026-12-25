@@ -9,11 +9,14 @@ use std::{
 use tokio::sync::watch;
 
 const FRAME_HISTORY: usize = 24;
+const CAPTURE_RATE_WINDOW: usize = 120;
 
 #[derive(Default)]
 struct State {
     frames: VecDeque<(u64, Arc<Frame>)>,
+    spare_pixels: Option<Vec<u8>>,
     frame_intervals_ns: VecDeque<u64>,
+    frame_interval_total_ns: u128,
     last_frame_at: Option<std::time::Instant>,
     screen_refresh_hz: Option<f64>,
     capture_rate_hz: Option<f64>,
@@ -50,6 +53,20 @@ impl FrameSource {
         self.notify.is_closed()
     }
 
+    pub fn pixel_buffer(&self, roi: Option<Roi>, size: usize) -> Vec<u8> {
+        let recycled = {
+            let mut state = self.state.lock().unwrap();
+            if state.roi == roi {
+                state.spare_pixels.take()
+            } else {
+                None
+            }
+        };
+        let mut pixels = recycled.unwrap_or_default();
+        pixels.reserve(size);
+        pixels
+    }
+
     pub fn publish(&self, roi: Option<Roi>, frame: Frame) {
         let mut state = self.state.lock().unwrap();
         if state.roi != roi {
@@ -58,28 +75,28 @@ impl FrameSource {
         if let Some(previous) = state.last_frame_at.replace(frame.at) {
             let interval_ns = frame.at.saturating_duration_since(previous).as_nanos() as u64;
             if interval_ns != 0 {
+                if state.frame_intervals_ns.len() == CAPTURE_RATE_WINDOW {
+                    let oldest = state.frame_intervals_ns.pop_front().unwrap();
+                    state.frame_interval_total_ns -= u128::from(oldest);
+                }
                 state.frame_intervals_ns.push_back(interval_ns);
-                if state.frame_intervals_ns.len() > 120 {
-                    state.frame_intervals_ns.pop_front();
-                }
-                let total = state
-                    .frame_intervals_ns
-                    .iter()
-                    .map(|&interval| u128::from(interval))
-                    .sum::<u128>();
-                if total != 0 {
-                    state.capture_rate_hz = Some(
-                        state.frame_intervals_ns.len() as f64 * 1_000_000_000.0 / total as f64,
-                    );
-                }
+                state.frame_interval_total_ns += u128::from(interval_ns);
+                state.capture_rate_hz = Some(
+                    state.frame_intervals_ns.len() as f64 * 1_000_000_000.0
+                        / state.frame_interval_total_ns as f64,
+                );
             }
         }
         state.screen_refresh_hz = frame.screen_refresh_hz.filter(|rate| *rate > 0.0);
         state.sequence += 1;
         let sequence = state.sequence;
         let history = if state.calibrated { FRAME_HISTORY } else { 1 };
-        if state.frames.len() == history {
-            state.frames.pop_front();
+        if state.frames.len() == history
+            && let Some((_, oldest)) = state.frames.pop_front()
+            && let Some(mut oldest) = Arc::into_inner(oldest)
+        {
+            oldest.pixels.clear();
+            state.spare_pixels = Some(oldest.pixels);
         }
         state.frames.push_back((sequence, Arc::new(frame)));
         let _ = self.notify.send(());
@@ -130,6 +147,7 @@ impl Capture {
         state.roi = Some(absolute);
         state.calibrated = true;
         state.frames.clear();
+        state.spare_pixels = None;
         state.frames.push_back(cropped);
         Ok(absolute)
     }
@@ -148,6 +166,18 @@ impl Capture {
             screen_hz: state.screen_refresh_hz,
             capture_hz: state.capture_rate_hz,
         }
+    }
+
+    pub(crate) fn recent_frames(&self) -> (Option<Roi>, Vec<Arc<Frame>>) {
+        let state = self.state.lock().unwrap();
+        let start = state.frames.len().saturating_sub(3);
+        let frames = state
+            .frames
+            .iter()
+            .skip(start)
+            .map(|(_, frame)| frame.clone())
+            .collect();
+        (state.roi, frames)
     }
 
     pub async fn frame(
@@ -176,12 +206,13 @@ impl Capture {
                         Some(sequence) if !ordered => {
                             state.frames.back().filter(|(index, _)| *index > sequence)
                         }
-                        Some(sequence) => {
-                            if let Some((oldest, _)) = state.frames.front() {
+                        Some(sequence) => match state.frames.front() {
+                            Some((oldest, _)) => {
                                 ensure!(*oldest <= sequence + 1, "capture consumer missed frames");
+                                state.frames.get((sequence + 1 - oldest) as usize)
                             }
-                            state.frames.iter().find(|(index, _)| *index > sequence)
-                        }
+                            None => None,
+                        },
                     };
                     if let Some(frame) = next {
                         return Ok(frame.clone());
@@ -218,6 +249,61 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn recycles_only_unshared_frames_and_discards_full_screen_buffers_after_narrowing() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let (notify, changed) = watch::channel(());
+        let source = FrameSource {
+            state: state.clone(),
+            notify,
+        };
+        let mut capture = Capture {
+            state,
+            changed,
+            worker: None,
+        };
+        let roi = Roi {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let publish = || {
+            let mut pixels = source.pixel_buffer(None, 32);
+            pixels.resize(32, 10);
+            source.publish(
+                None,
+                Frame {
+                    width: 8,
+                    height: 4,
+                    pixels,
+                    at: Instant::now(),
+                    gap_ns: None,
+                    read_ns: 0,
+                    dropped: 0,
+                    screen_refresh_hz: None,
+                    source_timing: None,
+                },
+            );
+        };
+        publish();
+        let first = capture.state.lock().unwrap().frames[0].1.clone();
+        publish();
+        assert!(capture.state.lock().unwrap().spare_pixels.is_none());
+        let second_pixels = capture.state.lock().unwrap().frames[0].1.pixels.as_ptr();
+        publish();
+        let mut reused = source.pixel_buffer(None, 32);
+        assert_eq!(reused.as_ptr(), second_pixels);
+        assert!(reused.is_empty());
+        reused.resize(32, 42);
+        assert_eq!(first.pixels, [10; 32]);
+
+        publish();
+        assert!(capture.state.lock().unwrap().spare_pixels.is_some());
+        assert_eq!(capture.narrow(roi).unwrap(), roi);
+        assert!(capture.state.lock().unwrap().spare_pixels.is_none());
+    }
+
+    #[test]
     fn estimates_capture_rate_from_delivered_frame_timestamps() {
         let state = Arc::new(Mutex::new(State::default()));
         let (notify, _) = watch::channel(());
@@ -238,6 +324,7 @@ mod tests {
                     read_ns: 0,
                     dropped: 0,
                     screen_refresh_hz: Some(60.0),
+                    source_timing: None,
                 },
             );
         }

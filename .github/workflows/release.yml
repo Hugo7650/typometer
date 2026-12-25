@@ -21,8 +21,8 @@ jobs:
           sudo apt-get install --no-install-recommends -y \
             build-essential clang libclang-dev libfontconfig1-dev \
             libpipewire-0.3-dev libspa-0.2-dev libxkbcommon-dev pkg-config
-      - name: Build GUI binary
-        run: cargo build --locked --release --features gui
+      - name: Build Typometer
+        run: cargo build --locked --release
       - name: Package source and binary
         shell: bash
         run: |
@@ -30,7 +30,7 @@ jobs:
           package="typometer-${version}-linux-x86_64"
           mkdir -p "dist/${package}"
           cp target/release/typometer Cargo.toml Cargo.lock README.md "dist/${package}/"
-          cp -R src "dist/${package}/src"
+          cp -R src tests "dist/${package}/"
           tar -czf "dist/${package}.tar.gz" -C dist "${package}"
       - uses: actions/upload-artifact@v4
         with:
@@ -44,8 +44,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build GUI binary
-        run: cargo build --locked --release --features gui
+      - name: Build Typometer
+        run: cargo build --locked --release
       - name: Package source and binary
         shell: pwsh
         run: |
@@ -54,6 +54,7 @@ jobs:
           New-Item -ItemType Directory -Path "dist/$package/src" -Force | Out-Null
           Copy-Item target/release/typometer.exe, Cargo.toml, Cargo.lock, README.md "dist/$package/"
           Copy-Item -Recurse src/* "dist/$package/src/"
+          Copy-Item -Recurse tests "dist/$package/"
           Compress-Archive -Path "dist/$package/*" -DestinationPath "dist/$package.zip"
       - uses: actions/upload-artifact@v4
         with:

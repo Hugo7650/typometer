@@ -12,6 +12,7 @@ pub struct Report {
     pub summary: Summary,
     pub csv: Option<PathBuf>,
     pub error: Option<anyhow::Error>,
+    pub diagnostics: Option<Box<crate::diagnostics::Bundle>>,
 }
 
 pub async fn run(
@@ -20,51 +21,78 @@ pub async fn run(
     path: Option<&Path>,
     interaction: &crate::interaction::Interaction,
     cancel: Option<oneshot::Receiver<()>>,
-) -> Result<Report> {
-    let output = path.map(Output::create).transpose()?;
-    let csv = output.as_ref().map(|output| output.csv_path().to_owned());
+) -> Report {
     let mut samples = Vec::new();
     let mut backend = None;
     let mut measured_roi = None;
-    let outcome = platform::measure(
-        roi,
-        settings,
-        &mut samples,
-        &mut backend,
-        &mut measured_roi,
-        interaction,
-        cancel,
-    )
-    .await;
+    let (output, outcome) = match path.map(Output::create).transpose() {
+        Ok(output) => {
+            let outcome = platform::measure(
+                roi,
+                settings,
+                &mut samples,
+                &mut backend,
+                &mut measured_roi,
+                interaction,
+                cancel,
+            )
+            .await;
+            (output, outcome)
+        }
+        Err(error) => (None, Err(error)),
+    };
     let summary = Summary::compute(&samples);
+    let mut metadata = Metadata {
+        schema_version: 3,
+        platform: platform::PLATFORM,
+        desktop: platform::desktop(),
+        capture_backend: platform::CAPTURE_BACKEND,
+        input_backend: backend,
+        time_basis: platform::TIME_BASIS,
+        requested_samples: settings.count,
+        requested_warmup: settings.warmup,
+        interval_ms: settings.interval.as_millis() as u64,
+        timeout_ms: settings.timeout.as_millis() as u64,
+        batch_size: settings.batch_size,
+        roi: measured_roi,
+        requested_roi: roi,
+        error: outcome.as_ref().err().map(|error| format!("{error:#}")),
+        summary,
+    };
+    let mut error = outcome.err();
+    let mut csv = None;
     if let Some(output) = output {
-        let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
-        output.write(
-            &samples,
-            &Metadata {
-                schema_version: 2,
-                platform: platform::PLATFORM,
-                desktop: platform::desktop(),
-                capture_backend: platform::CAPTURE_BACKEND,
-                input_backend: backend,
-                time_basis: platform::TIME_BASIS,
-                requested_samples: settings.count,
-                requested_warmup: settings.warmup,
-                interval_ms: settings.interval.as_millis() as u64,
-                timeout_ms: settings.timeout.as_millis() as u64,
-                batch_size: settings.batch_size,
-                roi: measured_roi,
-                requested_roi: roi,
-                error: error.as_deref(),
-                summary: &summary,
-            },
-        )?;
+        let path = output.csv_path().to_owned();
+        match output.write(&samples, &metadata) {
+            Ok(()) => csv = Some(path),
+            Err(write_error) => {
+                let message = format!("save results to {}: {write_error:#}", path.display());
+                error = Some(error.map_or_else(
+                    || anyhow::anyhow!("{message}"),
+                    |error| error.context(message.clone()),
+                ));
+                metadata.error = error.as_ref().map(|error| format!("{error:#}"));
+            }
+        }
     }
-    Ok(Report {
+    Report {
         summary,
         csv,
-        error: outcome.err(),
-    })
+        diagnostics: if error.is_some() {
+            interaction.take_screenshots().map(|screenshots| {
+                Box::new(crate::diagnostics::Bundle {
+                    metadata,
+                    samples,
+                    screenshots,
+                    auto_cleanup: settings.auto_cleanup,
+                    countdown: settings.countdown,
+                })
+            })
+        } else {
+            None
+        },
+        error,
+    }
 }
 
 pub async fn cancelled<T>(cancel: &mut Option<oneshot::Receiver<()>>) -> Result<T> {

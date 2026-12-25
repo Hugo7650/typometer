@@ -1,6 +1,6 @@
 [package]
 name = "typometer"
-version = "0.3.7"
+version = "0.4.0"
 edition = "2024"
 description = "Measure editor typing latency on Linux Wayland and Windows"
 repository = "https://github.com/Hugo7650/typometer"
@@ -12,25 +12,24 @@ codegen-units = 1
 lto = "thin"
 strip = "symbols"
 
-[features]
-gui = ["dep:cpui"]
-
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 csv = "1"
-cpui = { version = "0.4.3", optional = true }
+cpui = "0.4.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+zip = { version = "4.6", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.12", default-features = false, features = ["tokio"] }
 futures-util = "0.3"
 pipewire = "0.9.2"
 reis = { version = "0.5", features = ["tokio"] }
-rustix = { version = "1", features = ["time"] }
+rustix = { version = "1", features = ["event", "fs", "mm", "time"] }
 xkbcommon-dl = "0.4"
 
 [target.'cfg(windows)'.dependencies]

@@ -1,8 +1,10 @@
 use crate::{
     benchmark::Settings,
     capture::CaptureRates,
+    diagnostics::Bundle,
     interaction::{Interaction, Progress},
     platform,
+    results::Summary,
     session::{self, Report},
 };
 use anyhow::{Context as _, Result};
@@ -11,6 +13,7 @@ use cpui::{
     TableColumn, Ui, Window,
 };
 use std::{
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -64,8 +67,13 @@ struct MeasurementCommand {
     path: Option<PathBuf>,
     interaction: Interaction,
     cancelled: oneshot::Receiver<()>,
-    finished: mpsc::Sender<Result<Report>>,
+    events: mpsc::Sender<MeasurementEvent>,
     wake: cpui::Waker,
+}
+
+pub(crate) enum MeasurementEvent {
+    Progress(Progress),
+    Finished(Report),
 }
 
 #[derive(Clone, Copy)]
@@ -77,19 +85,31 @@ struct ResponsiveBarLayout {
     side_padding_px: usize,
 }
 
-#[derive(Clone, Copy)]
-struct RunMetrics {
-    median_ms: Option<f64>,
-    p95_ms: Option<f64>,
-    mean_ms: Option<f64>,
-    valid: usize,
-    failed: usize,
+impl ResponsiveBarLayout {
+    fn content_width_px(self, slots: usize) -> usize {
+        slots * self.slot_px + 2 * self.side_padding_px
+    }
+
+    fn slot_at(self, x_px: f32) -> f32 {
+        (x_px - self.side_padding_px as f32) / self.slot_px as f32
+    }
+
+    fn hovered_sample(self, x_px: f32, samples: usize) -> Option<usize> {
+        let slot = self.slot_at(x_px);
+        (slot >= 0.0 && slot < samples as f32).then_some(slot as usize)
+    }
+
+    fn visible_samples(self, left_px: f32, right_px: f32, samples: usize) -> Range<usize> {
+        let start = (self.slot_at(left_px).floor() as usize).min(samples);
+        let end = (self.slot_at(right_px).ceil() as usize).min(samples);
+        start..end
+    }
 }
 
 struct RunRecord {
     program_name: String,
     latencies: Vec<u64>,
-    metrics: RunMetrics,
+    summary: Summary,
     screen_refresh_hz: Option<f64>,
     capture_rate_hz: Option<f64>,
 }
@@ -124,13 +144,14 @@ struct Dashboard {
     phase: Phase,
     count: u64,
     interval: u64,
+    auto_cleanup: bool,
     path: Option<PathBuf>,
     choosing_path: bool,
+    choosing_diagnostic_path: bool,
     running: bool,
     close_after_stop: bool,
     cancel: Option<oneshot::Sender<()>>,
-    events: Option<Receiver<Progress>>,
-    finished: Option<Receiver<Result<Report>>>,
+    events: Option<Receiver<MeasurementEvent>>,
     focused: Arc<AtomicBool>,
     latencies: Vec<u64>,
     program_name: String,
@@ -142,6 +163,9 @@ struct Dashboard {
     capture_rate_hz: Option<f64>,
     report: Option<Report>,
     error: Option<String>,
+    diagnostics: Option<(Arc<Bundle>, String)>,
+    diagnostic_export: Option<Receiver<Result<PathBuf>>>,
+    diagnostic_status: Option<Result<PathBuf, String>>,
 }
 
 impl Dashboard {
@@ -151,13 +175,14 @@ impl Dashboard {
             phase: Phase::Ready,
             count: 100,
             interval: 20,
+            auto_cleanup: true,
             path: None,
             choosing_path: false,
+            choosing_diagnostic_path: false,
             running: false,
             close_after_stop: false,
             cancel: None,
             events: None,
-            finished: None,
             focused: Arc::new(AtomicBool::new(false)),
             latencies: Vec::new(),
             program_name: String::new(),
@@ -169,10 +194,17 @@ impl Dashboard {
             capture_rate_hz: None,
             report: None,
             error: None,
+            diagnostics: None,
+            diagnostic_export: None,
+            diagnostic_status: None,
         }
     }
     fn start(&mut self, ui: &Ui<'_>) {
-        if self.running || self.choosing_path {
+        if self.running
+            || self.choosing_path
+            || self.choosing_diagnostic_path
+            || self.diagnostic_export.is_some()
+        {
             return;
         }
         self.latencies.clear();
@@ -184,6 +216,8 @@ impl Dashboard {
         self.capture_rate_hz = None;
         self.report = None;
         self.error = None;
+        self.diagnostics = None;
+        self.diagnostic_status = None;
         self.running = true;
         self.phase = Phase::Connecting;
         self.focused.store(ui.window_focused(), Ordering::Release);
@@ -195,16 +229,17 @@ impl Dashboard {
             interval: Duration::from_millis(self.interval),
             timeout: Duration::from_secs(3),
             countdown: 3,
+            auto_cleanup: self.auto_cleanup,
         };
         let path = self.path.clone();
         let focused = self.focused.clone();
-        let (progress, receiver) = mpsc::channel();
-        let (finish, result) = mpsc::channel();
+        let (events, receiver) = mpsc::channel();
         let wake = ui.waker();
         let interaction = Interaction::Graphical {
-            progress,
+            events: events.clone(),
             focused,
             wake: wake.clone(),
+            screenshots: Default::default(),
         };
         let (cancel, cancelled) = oneshot::channel();
         let request = MeasurementCommand {
@@ -212,7 +247,7 @@ impl Dashboard {
             path,
             interaction,
             cancelled,
-            finished: finish,
+            events,
             wake,
         };
         if self.worker.send(request).is_err() {
@@ -223,7 +258,6 @@ impl Dashboard {
         }
         self.cancel = Some(cancel);
         self.events = Some(receiver);
-        self.finished = Some(result);
     }
 
     fn stop(&mut self) {
@@ -258,56 +292,45 @@ impl Dashboard {
         }
     }
 
+    fn consume_events(&mut self) -> Option<Result<Report>> {
+        loop {
+            match self.events.as_ref()?.try_recv() {
+                Ok(MeasurementEvent::Progress(progress)) => self.apply_progress(progress),
+                Ok(MeasurementEvent::Finished(report)) => return Some(Ok(report)),
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Some(Err(anyhow::anyhow!(
+                        "measurement worker exited without a result"
+                    )));
+                }
+            }
+        }
+    }
+
     fn finish(&mut self, result: Result<Report>) {
         self.phase = Phase::Finished;
         self.running = false;
         self.cancel = None;
         match result {
-            Ok(report) => {
+            Ok(mut report) => {
                 self.error = report.error.as_ref().map(|error| format!("{error:#}"));
-                let metrics = RunMetrics {
-                    median_ms: report.summary.median_ms,
-                    p95_ms: report.summary.p95_ms,
-                    mean_ms: report.summary.mean_ms,
-                    valid: report.summary.valid,
-                    failed: report.summary.failed,
-                };
+                self.diagnostics = report
+                    .diagnostics
+                    .take()
+                    .map(|bundle| (Arc::from(bundle), self.program_name.trim().to_owned()));
+                let summary = report.summary;
                 self.report = Some(report);
-                self.add_history_record(metrics);
+                self.add_history_record(summary);
             }
             Err(error) => {
                 self.error = Some(format!("{error:#}"));
-                self.add_history_record(self.metrics_from_latencies());
+                self.add_history_record(Summary::from_latencies(self.latencies.clone(), 0));
             }
         }
     }
 
-    fn metrics_from_latencies(&self) -> RunMetrics {
-        let mut values = self
-            .latencies
-            .iter()
-            .map(|ns| *ns as f64 / 1_000_000.0)
-            .collect::<Vec<_>>();
-        values.sort_by(f64::total_cmp);
-        let valid = values.len();
-        let median_ms = (valid != 0).then(|| {
-            if valid % 2 == 0 {
-                (values[valid / 2 - 1] + values[valid / 2]) / 2.0
-            } else {
-                values[valid / 2]
-            }
-        });
-        RunMetrics {
-            median_ms,
-            p95_ms: (valid != 0).then(|| values[(valid * 95).div_ceil(100) - 1]),
-            mean_ms: (valid != 0).then(|| values.iter().sum::<f64>() / valid as f64),
-            valid,
-            failed: 0,
-        }
-    }
-
-    fn add_history_record(&mut self, metrics: RunMetrics) {
-        if self.latencies.is_empty() && metrics.valid == 0 && metrics.failed == 0 {
+    fn add_history_record(&mut self, summary: Summary) {
+        if summary.valid == 0 && summary.failed == 0 {
             return;
         }
         let program_name = if self.program_name.trim().is_empty() {
@@ -318,7 +341,7 @@ impl Dashboard {
         self.history.push(RunRecord {
             program_name,
             latencies: self.latencies.clone(),
-            metrics,
+            summary,
             screen_refresh_hz: self.screen_refresh_hz,
             capture_rate_hz: self.capture_rate_hz,
         });
@@ -326,7 +349,7 @@ impl Dashboard {
     }
 
     fn choose_path(&mut self, ui: &mut Ui<'_>) {
-        if self.running || self.choosing_path {
+        if self.running || self.choosing_path || self.choosing_diagnostic_path {
             return;
         }
         let name = self
@@ -363,6 +386,58 @@ impl Dashboard {
                 _ => {}
             }
             self.choosing_path = false;
+        }
+    }
+
+    fn choose_diagnostic_path(&mut self, ui: &mut Ui<'_>) {
+        ui.show_file_dialog(
+            "diagnostics",
+            FileDialog::save_file()
+                .title("Save diagnostics")
+                .file_name("typometer-diagnostics.zip")
+                .filter("ZIP archive", &["zip"]),
+        );
+        self.choosing_diagnostic_path = true;
+    }
+
+    fn read_diagnostic_dialog(&mut self, ui: &Ui<'_>) {
+        if !self.choosing_diagnostic_path {
+            return;
+        }
+        let Some(outcome) = ui.file_dialog_outcome("diagnostics") else {
+            return;
+        };
+        self.choosing_diagnostic_path = false;
+        match outcome {
+            FileDialogOutcome::Chosen(paths) => {
+                let (Some(path), Some((bundle, program))) = (paths.first(), &self.diagnostics)
+                else {
+                    return;
+                };
+                let path = path.with_extension("zip");
+                let bundle = bundle.clone();
+                let program = program.clone();
+                let wake = ui.waker();
+                let (sender, receiver) = mpsc::channel();
+                self.diagnostic_status = None;
+                match std::thread::Builder::new()
+                    .name("typometer-diagnostics".into())
+                    .spawn(move || {
+                        let result = bundle.write(&path, &program).map(|()| path);
+                        let _ = sender.send(result);
+                        wake.wake();
+                    }) {
+                    Ok(_) => self.diagnostic_export = Some(receiver),
+                    Err(error) => {
+                        self.diagnostic_status =
+                            Some(Err(format!("Could not start diagnostic export: {error}")))
+                    }
+                }
+            }
+            FileDialogOutcome::Unavailable => {
+                self.diagnostic_status = Some(Err("The system file picker is unavailable.".into()));
+            }
+            _ => {}
         }
     }
 
@@ -426,22 +501,18 @@ impl Dashboard {
         let capacity = layout.map_or(0, |layout| layout.capacity);
         let content_slots = source_latencies.len().max(capacity);
         let canvas_width = layout.map_or(available_width, |layout| {
-            (content_slots * layout.slot_px) as f32 / scale + RIGHT
+            layout.content_width_px(content_slots) as f32 / scale + RIGHT
         });
         let millis = source_latencies
             .iter()
             .map(|ns| *ns as f64 / 1_000_000.0)
             .collect::<Vec<_>>();
-        let mut sorted = millis.clone();
-        sorted.sort_by(f64::total_cmp);
-        let median = sorted
-            .get(sorted.len().saturating_sub(1) / 2)
-            .copied()
-            .unwrap_or(0.0);
-        let p95 = sorted
-            .get(((sorted.len() as f64 * 0.95).ceil() as usize).saturating_sub(1))
-            .copied()
-            .unwrap_or(0.0);
+        let summary = selected.map_or_else(
+            || Summary::from_latencies(source_latencies.to_vec(), 0),
+            |run| run.summary,
+        );
+        let median = summary.median_ms;
+        let p95 = summary.p95_ms;
         let has_samples = !millis.is_empty();
         let maximum = millis.iter().copied().fold(0.0_f64, f64::max);
         let screen_frame_ms = screen_refresh_hz.map(|rate| 1000.0 / rate);
@@ -507,10 +578,9 @@ impl Dashboard {
                             .aria_label("Latency by sample, in milliseconds")
                             .paint(|p| {
                                 let (width, height) = p.size();
-                                let plot_width =
-                                    layout.map_or((width - RIGHT).max(1.0), |layout| {
-                                        (layout.capacity.max(millis.len()) * layout.slot_px) as f32
-                                            / scale
+                                let plot_width = layout
+                                    .map_or((width - RIGHT).max(1.0), |layout| {
+                                        layout.content_width_px(content_slots) as f32 / scale
                                     });
                                 let plot_height = (height - TOP - BOTTOM).max(1.0);
                                 let bottom = TOP + plot_height;
@@ -526,7 +596,7 @@ impl Dashboard {
                                 }
                                 p.line((0.0, bottom), (plot_width, bottom), 1.0, axis);
 
-                                if millis.is_empty() {
+                                let Some(layout) = layout.filter(|_| has_samples) else {
                                     p.text(
                                         Font::ui(13.0),
                                         (10.0, TOP + plot_height * 0.45),
@@ -538,9 +608,7 @@ impl Dashboard {
                                         text,
                                     );
                                     return;
-                                }
-
-                                let layout = layout.expect("samples require a bar layout");
+                                };
                                 let slot = layout.slot_px as f32 / scale;
                                 let series_left = layout.side_padding_px as f32 / scale;
                                 let bar_width = layout.bar_px as f32 / scale;
@@ -564,7 +632,7 @@ impl Dashboard {
 
                                 for (value, color) in [(median, theme.warning), (p95, theme.danger)]
                                 {
-                                    if value <= axis_max {
+                                    if let Some(value) = value.filter(|value| *value <= axis_max) {
                                         let y = bottom - (value / axis_max) as f32 * plot_height;
                                         let mut x = 0.0;
                                         while x < plot_width {
@@ -623,13 +691,9 @@ impl Dashboard {
                     ui.pointer().and_then(|(x, _)| {
                         let layout = layout?;
                         let local_x_px = (x - response.rect().x) * scale;
-                        if local_x_px < layout.side_padding_px as f32
-                            || local_x_px >= (millis.len() * layout.slot_px) as f32
-                        {
-                            return None;
-                        }
-                        let index = (local_x_px / layout.slot_px as f32) as usize;
-                        (index < millis.len()).then(|| (index + 1, millis[index]))
+                        layout
+                            .hovered_sample(local_x_px, millis.len())
+                            .map(|index| (index + 1, millis[index]))
                     })
                 } else {
                     None
@@ -638,18 +702,14 @@ impl Dashboard {
                 let scroll_offset_px = ui.scroll_offset_x(&scroll_area) * scale;
                 let viewport_width_px = scroll_metrics
                     .map_or(plot_viewport * scale, |metrics| metrics.viewport * scale);
-                let visible_start = layout
-                    .map_or(0, |layout| {
-                        (scroll_offset_px / layout.slot_px as f32).floor() as usize
-                    })
-                    .min(millis.len());
-                let visible_end = layout
-                    .map_or(millis.len(), |layout| {
-                        ((scroll_offset_px + viewport_width_px) / layout.slot_px as f32).ceil()
-                            as usize
-                    })
-                    .min(millis.len());
-                (hovered, visible_start, visible_end)
+                let visible = layout.map_or(0..0, |layout| {
+                    layout.visible_samples(
+                        scroll_offset_px,
+                        scroll_offset_px + viewport_width_px,
+                        millis.len(),
+                    )
+                });
+                (hovered, visible.start, visible.end)
             });
 
         let (median_color, p95_color, screen_color, capture_color) = (
@@ -659,24 +719,24 @@ impl Dashboard {
             ui.theme().success,
         );
         ui.row().w_fill().items_center().gap(14).children(|ui| {
-            if has_samples {
-                ui.text(format!("Median {median:.2} ms"))
-                    .text_sm()
-                    .text_color(median_color);
-                ui.text(format!("P95 {p95:.2} ms"))
-                    .text_sm()
-                    .text_color(p95_color);
-            } else {
-                ui.text("Median —").muted().text_sm();
-                ui.text("P95 —").muted().text_sm();
-            }
+            ui.text(format!("Median {}", format_ms(median)))
+                .text_sm()
+                .text_color(median_color);
+            ui.text(format!("P95 {}", format_ms(p95)))
+                .text_sm()
+                .text_color(p95_color);
             ui.spacer();
             let status = hovered.map_or_else(
                 || {
-                    if has_samples {
-                        let first = visible_start.min(source_latencies.len() - 1) + 1;
-                        let last = visible_end.max(first).min(source_latencies.len());
-                        format!("Samples {}–{} / {}", first, last, source_latencies.len())
+                    if visible_start < visible_end {
+                        format!(
+                            "Samples {}–{} / {}",
+                            visible_start + 1,
+                            visible_end,
+                            source_latencies.len()
+                        )
+                    } else if has_samples {
+                        format!("{} samples", source_latencies.len())
                     } else {
                         "Waiting for samples".to_owned()
                     }
@@ -704,6 +764,7 @@ impl App for Dashboard {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.focused.store(ui.window_focused(), Ordering::Release);
         self.read_file_dialog(ui);
+        self.read_diagnostic_dialog(ui);
 
         ui.column().fill().p(22).gap(12).children(|ui| {
             ui.card().w_fill().children(|ui| {
@@ -719,7 +780,7 @@ impl App for Dashboard {
                             let selected_metrics = self
                                 .selected_run
                                 .and_then(|index| self.history.get(index))
-                                .map(|run| run.metrics);
+                                .map(|run| run.summary);
                             let message = selected_metrics.map_or_else(
                                 || format!("{} samples planned", self.count),
                                 |metrics| {
@@ -736,7 +797,9 @@ impl App for Dashboard {
                         if ui.button(label).danger().disabled(!can_cancel).clicked() {
                             self.stop();
                         }
-                    } else if ui.button("Start measurement").primary().clicked() {
+                    } else if ui.button("Start measurement").primary()
+                        .disabled(self.choosing_path || self.choosing_diagnostic_path || self.diagnostic_export.is_some())
+                        .clicked() {
                         self.start(ui);
                     }
                 });
@@ -748,84 +811,117 @@ impl App for Dashboard {
                 .scrollbar(Scrollbar::Scroll)
                 .children(|ui| {
             ui.row().w_fill().gap(16).children(|ui| {
-                ui.card().w(272).h_fill().children(|ui| {
-                    ui.heading("Measurement");
-                    ui.text("Program name").muted().text_sm();
-                    let name_changed = ui
-                        .text_input(&mut self.program_name)
-                        .placeholder("Auto-detect or enter a name")
-                        .disabled(self.running)
-                        .response()
-                        .changed();
-                    if name_changed {
-                        self.custom_program_name = !self.program_name.trim().is_empty();
-                    }
-                    if cfg!(windows) {
-                        if ui
-                            .button("Auto-detect")
-                            .small()
+                ui.column().w(272).gap(14).children(|ui| {
+                    ui.card().w_fill().children(|ui| {
+                        ui.heading("Measurement");
+                        ui.text("Program name").muted().text_sm();
+                        let name_changed = ui
+                            .text_input(&mut self.program_name)
+                            .placeholder("Auto-detect or enter a name")
                             .disabled(self.running)
-                            .clicked()
-                        {
-                            self.program_name.clear();
-                            self.custom_program_name = false;
+                            .response()
+                            .changed();
+                        if name_changed {
+                            self.custom_program_name = !self.program_name.trim().is_empty();
                         }
-                    } else {
-                        ui.text("Enter the application name manually on Linux.")
-                            .muted()
-                            .text_sm();
-                    }
-                    if let Some(value) = Self::preference(
-                        ui,
-                        "Samples",
-                        &[(25, "25"), (50, "50"), (100, "100"), (200, "200")],
-                        self.count,
-                        self.running,
-                    ) && !self.running
-                    {
-                        self.count = value;
-                    }
-                    if let Some(value) = Self::preference(
-                        ui,
-                        "Pause after detection",
-                        &[(0, "0 ms"), (20, "20 ms"), (50, "50 ms"), (100, "100 ms")],
-                        self.interval,
-                        self.running,
-                    ) && !self.running
-                    {
-                        self.interval = value;
-                    }
-                    ui.separator();
-                    ui.text("Results file").muted().text_sm();
-                    ui.text(
-                        self.path
-                            .as_ref()
-                            .map_or_else(|| "No file selected".to_owned(), |p| p.display().to_string()),
-                    )
-                    .truncate();
-                    ui.row().gap(6).children(|ui| {
-                        if ui
-                            .button("Choose location")
-                            .small()
-                            .disabled(self.running || self.choosing_path)
-                            .clicked()
-                        {
-                            self.choose_path(ui);
+                        if cfg!(windows) {
+                            if ui
+                                .button("Auto-detect")
+                                .small()
+                                .disabled(self.running)
+                                .clicked()
+                            {
+                                self.program_name.clear();
+                                self.custom_program_name = false;
+                            }
+                        } else {
+                            ui.text("Enter the application name manually on Linux.")
+                                .muted()
+                                .text_sm();
                         }
-                        if self.path.is_some()
-                            && ui
-                                .button("Clear")
+                        if let Some(value) = Self::preference(
+                            ui,
+                            "Samples",
+                            &[(25, "25"), (50, "50"), (100, "100"), (200, "200")],
+                            self.count,
+                            self.running,
+                        ) && !self.running
+                        {
+                            self.count = value;
+                        }
+                        if let Some(value) = Self::preference(
+                            ui,
+                            "Pause after detection",
+                            &[(0, "0 ms"), (20, "20 ms"), (50, "50 ms"), (100, "100 ms")],
+                            self.interval,
+                            self.running,
+                        ) && !self.running
+                        {
+                            self.interval = value;
+                        }
+                        ui.checkbox(&mut self.auto_cleanup, "Automatically remove test periods")
+                            .disabled(self.running);
+                        ui.separator();
+                        ui.text("Results file").muted().text_sm();
+                        ui.text(
+                            self.path
+                                .as_ref()
+                                .map_or_else(|| "No file selected".to_owned(), |p| p.display().to_string()),
+                        )
+                        .truncate();
+                        ui.row().gap(6).children(|ui| {
+                            if ui
+                                .button("Choose location")
                                 .small()
                                 .disabled(self.running || self.choosing_path)
                                 .clicked()
-                        {
-                            self.path = None;
-                        }
+                            {
+                                self.choose_path(ui);
+                            }
+                            if self.path.is_some()
+                                && ui
+                                    .button("Clear")
+                                    .small()
+                                    .disabled(self.running || self.choosing_path)
+                                    .clicked()
+                            {
+                                self.path = None;
+                            }
+                        });
+                        ui.text("Use a disposable document. Keep the caret at the end of the test line throughout the run.")
+                            .muted()
+                            .text_sm();
                     });
-                    ui.spacer();
-                    ui.text("Use a disposable document. Place the caret at the end of a test line before starting.")
-                        .muted()
-                        .text_sm();
+
+                    if let Some(error) = &self.error {
+                        let save = ui.card().w_fill().children(|ui| {
+                            let danger = ui.theme().danger;
+                            ui.text(error).w_fill().selectable().text_sm().text_color(danger);
+                            if self.diagnostics.is_some() {
+                                ui.text("The ZIP can contain captured screen content.").w_fill().muted().text_sm();
+                                let exporting = self.diagnostic_export.is_some();
+                                let label = if exporting { "Saving diagnostics…" } else { "Save diagnostics…" };
+                                return ui.button(label).outline()
+                                    .disabled(self.choosing_path || self.choosing_diagnostic_path || exporting)
+                                    .clicked();
+                            }
+                            false
+                        });
+                        if save {
+                            self.choose_diagnostic_path(ui);
+                        }
+                    }
+                    if let Some(status) = &self.diagnostic_status {
+                        ui.card().w_fill().children(|ui| {
+                            match status {
+                                Ok(path) => { ui.text(format!("Saved diagnostics to {}", path.display())).w_fill().selectable().text_sm(); }
+                                Err(error) => {
+                                    let danger = ui.theme().danger;
+                                    ui.text(error).w_fill().selectable().text_sm().text_color(danger);
+                                }
+                            }
+                        });
+                    }
                 });
 
                 ui.column().w_fill().gap(14).children(|ui| {
@@ -833,14 +929,8 @@ impl App for Dashboard {
                         let selected_metrics = (!self.running)
                             .then(|| self.selected_run.and_then(|index| self.history.get(index)))
                             .flatten()
-                            .map(|run| run.metrics);
-                        let report_metrics = self.report.as_ref().map(|report| RunMetrics {
-                            median_ms: report.summary.median_ms,
-                            p95_ms: report.summary.p95_ms,
-                            mean_ms: report.summary.mean_ms,
-                            valid: report.summary.valid,
-                            failed: report.summary.failed,
-                        });
+                            .map(|run| run.summary);
+                        let report_metrics = self.report.as_ref().map(|report| report.summary);
                         let metrics = selected_metrics.or(report_metrics);
                         self.summary_card(ui, "Median", metrics.and_then(|m| m.median_ms));
                         self.summary_card(ui, "P95", metrics.and_then(|m| m.p95_ms));
@@ -874,23 +964,17 @@ impl App for Dashboard {
                                 .show(|row, index| {
                                     let run = &history[index];
                                     row.text(&run.program_name);
-                                    row.text(format_ms(run.metrics.median_ms));
-                                    row.text(format_ms(run.metrics.p95_ms));
+                                    row.text(format_ms(run.summary.median_ms));
+                                    row.text(format_ms(run.summary.p95_ms));
                                     row.text(format!(
                                         "{} / {}",
-                                        run.metrics.valid,
-                                        run.metrics.valid + run.metrics.failed
+                                        run.summary.valid,
+                                        run.summary.valid + run.summary.failed
                                     ));
                                 });
                         }
                     });
 
-                    if let Some(error) = &self.error {
-                        ui.card().w_fill().children(|ui| {
-                            let danger = ui.theme().danger;
-                            ui.text(error).text_color(danger);
-                        });
-                    }
                     if let Some(path) = self.report.as_ref().and_then(|r| r.csv.as_ref()) {
                         ui.card().w_fill().children(|ui| {
                             ui.text(format!("Saved {} and matching JSON", path.display()));
@@ -907,66 +991,41 @@ impl App for Dashboard {
             self.close_after_stop = true;
             self.stop();
             false
+        } else if self.diagnostic_export.is_some() {
+            self.close_after_stop = true;
+            false
         } else {
             true
         }
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
-        let events = self
-            .events
-            .as_ref()
-            .map(|receiver| receiver.try_iter().collect::<Vec<_>>())
-            .unwrap_or_default();
-        for progress in events {
-            self.apply_progress(progress);
+        let export =
+            self.diagnostic_export
+                .as_ref()
+                .and_then(|receiver| match receiver.try_recv() {
+                    Ok(result) => Some(result.map_err(|error| format!("{error:#}"))),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("Diagnostic export stopped before it completed.".into()))
+                    }
+                });
+        if let Some(export) = export {
+            self.diagnostic_status = Some(export);
+            self.diagnostic_export = None;
+            if self.close_after_stop {
+                app.close_window(Window::MAIN);
+            }
         }
-        let result = self
-            .finished
-            .as_ref()
-            .and_then(|receiver| match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(
-                    "measurement worker exited without a result"
-                ))),
-            });
-        let finished = result.is_some();
-        if let Some(result) = result {
+        if let Some(result) = self.consume_events() {
             self.finish(result);
-        }
-        if finished {
             self.events = None;
-            self.finished = None;
             if self.close_after_stop {
                 app.close_window(Window::MAIN);
             }
         }
         if app.windows().is_empty() {
             app.quit();
-        }
-    }
-}
-
-#[cfg(test)]
-mod chart_tests {
-    use super::responsive_bar_layout;
-
-    #[test]
-    fn responsive_bars_keep_identical_integer_widths_and_gaps() {
-        assert!(responsive_bar_layout(2).is_none());
-        let narrow = responsive_bar_layout(150).unwrap();
-        assert_eq!(narrow.capacity, 50);
-        assert_eq!(narrow.slot_px, 3);
-
-        for width in 3..=2048 {
-            let layout = responsive_bar_layout(width).unwrap();
-            assert!(layout.slot_px >= 3);
-            assert!(layout.bar_px > 0);
-            assert!(layout.gap_px > 0);
-            assert_eq!(layout.bar_px + layout.gap_px, layout.slot_px);
-            assert!(layout.side_padding_px * 2 + layout.capacity * layout.slot_px <= width);
-            assert!(width - (layout.side_padding_px * 2 + layout.capacity * layout.slot_px) <= 1);
         }
     }
 }
@@ -992,7 +1051,7 @@ pub fn open() -> Result<()> {
                     path,
                     interaction,
                     cancelled,
-                    finished,
+                    events,
                     wake,
                 } = request;
                 let result = runtime.block_on(session::run(
@@ -1002,7 +1061,7 @@ pub fn open() -> Result<()> {
                     &interaction,
                     Some(cancelled),
                 ));
-                let _ = finished.send(result);
+                let _ = events.send(MeasurementEvent::Finished(result));
                 wake.wake();
             }
         })
@@ -1016,4 +1075,77 @@ pub fn open() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("measurement worker panicked"))?;
     app_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chart_coordinates_include_padding_at_both_ends() {
+        let layout = responsive_bar_layout(600).unwrap();
+        assert_eq!(layout.side_padding_px, 12);
+        assert_eq!(layout.slot_px, 9);
+        assert_eq!(layout.content_width_px(64), 600);
+        assert_eq!(layout.hovered_sample(11.0, 64), None);
+        assert_eq!(layout.hovered_sample(16.0, 64), Some(0));
+        assert_eq!(layout.hovered_sample(583.0, 64), Some(63));
+        assert_eq!(layout.hovered_sample(588.0, 64), None);
+        assert_eq!(layout.visible_samples(21.0, 39.0, 64), 1..3);
+        assert_eq!(layout.visible_samples(12.0, 12.1, 64), 0..1);
+        assert_eq!(layout.visible_samples(587.0, 600.0, 64), 63..64);
+    }
+
+    #[test]
+    fn history_includes_progress_delivered_with_completion() {
+        let (worker, _) = mpsc::channel();
+        let mut dashboard = Dashboard::new(worker);
+        let (sender, receiver) = mpsc::channel();
+        dashboard.events = Some(receiver);
+        let latencies = vec![10_000_000, 20_000_000, 30_000_000, 40_000_000];
+
+        for &latency in &latencies[..3] {
+            sender
+                .send(MeasurementEvent::Progress(Progress::Sample(latency)))
+                .unwrap();
+        }
+        assert!(dashboard.consume_events().is_none());
+        sender
+            .send(MeasurementEvent::Progress(Progress::Sample(latencies[3])))
+            .unwrap();
+        sender
+            .send(MeasurementEvent::Finished(Report {
+                summary: Summary::from_latencies(latencies.clone(), 0),
+                csv: None,
+                error: None,
+                diagnostics: None,
+            }))
+            .unwrap();
+
+        let result = dashboard.consume_events().unwrap();
+        dashboard.finish(result);
+        let run = &dashboard.history[0];
+        assert_eq!(run.latencies, latencies);
+        assert_eq!(run.summary.valid, run.latencies.len());
+        assert_eq!(run.summary.median_ms, Some(25.0));
+        assert_eq!(run.summary.p95_ms, Some(40.0));
+    }
+
+    #[test]
+    fn responsive_bars_keep_identical_integer_widths_and_gaps() {
+        assert!(responsive_bar_layout(2).is_none());
+        let narrow = responsive_bar_layout(150).unwrap();
+        assert_eq!(narrow.capacity, 50);
+        assert_eq!(narrow.slot_px, 3);
+
+        for width in 3..=2048 {
+            let layout = responsive_bar_layout(width).unwrap();
+            assert!(layout.slot_px >= 3);
+            assert!(layout.bar_px > 0);
+            assert!(layout.gap_px > 0);
+            assert_eq!(layout.bar_px + layout.gap_px, layout.slot_px);
+            assert!(layout.side_padding_px * 2 + layout.capacity * layout.slot_px <= width);
+            assert!(width - (layout.side_padding_px * 2 + layout.capacity * layout.slot_px) <= 1);
+        }
+    }
 }

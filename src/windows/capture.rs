@@ -42,7 +42,8 @@ fn capture(monitor: Monitor, source: FrameSource) -> Result<()> {
             surface = Some(Surface::new(&desktop, &memory, region)?);
         }
         let buffer = surface.as_ref().context("missing Windows capture buffer")?;
-        let (at, pixels) = buffer.read(&desktop, x, y)?;
+        let pixels = source.pixel_buffer(roi, region.width * region.height);
+        let (at, pixels) = buffer.read(&desktop, x, y, pixels)?;
         let gap_ns = observed
             .replace(at)
             .map(|previous| ns(at.duration_since(previous)));
@@ -57,6 +58,7 @@ fn capture(monitor: Monitor, source: FrameSource) -> Result<()> {
                 read_ns: ns(read_start.elapsed()),
                 dropped: 0,
                 screen_refresh_hz: monitor.screen_refresh_hz.map(f64::from),
+                source_timing: None,
             },
         );
         std::thread::sleep(POLL_INTERVAL.saturating_sub(read_start.elapsed()));
@@ -162,7 +164,13 @@ impl<'a> Surface<'a> {
         })
     }
 
-    fn read(&self, desktop: &DesktopDc, x: i32, y: i32) -> Result<(Instant, Vec<u8>)> {
+    fn read(
+        &self,
+        desktop: &DesktopDc,
+        x: i32,
+        y: i32,
+        mut luma_pixels: Vec<u8>,
+    ) -> Result<(Instant, Vec<u8>)> {
         let (width, height) = self.dimensions;
         // SAFETY: the capture DC still has our packed DIB selected, and no
         // references to its pixels are live while GDI writes into it.
@@ -191,15 +199,14 @@ impl<'a> Surface<'a> {
         // SAFETY: 32-bit DIB rows are naturally aligned to four bytes, and
         // GDI has finished writing all width×height pixels.
         let pixels = unsafe { std::slice::from_raw_parts(self.bits.as_ptr(), width * height * 4) };
-        Ok((
-            at,
+        luma_pixels.extend(
             pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|&[blue, green, red, _]| luma(red, green, blue))
-                .collect(),
-        ))
+                .map(|&[blue, green, red, _]| luma(red, green, blue)),
+        );
+        Ok((at, luma_pixels))
     }
 }
 

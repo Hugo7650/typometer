@@ -55,6 +55,14 @@ pub struct Frame {
     pub read_ns: u64,
     pub dropped: u64,
     pub screen_refresh_hz: Option<f64>,
+    pub source_timing: Option<SourceTiming>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SourceTiming {
+    pub pts_ns: i64,
+    pub gap_ns: Option<u64>,
+    pub dequeue_monotonic_ns: i64,
 }
 
 impl Frame {
@@ -77,6 +85,7 @@ impl Frame {
             read_ns: self.read_ns,
             dropped: self.dropped,
             screen_refresh_hz: self.screen_refresh_hz,
+            source_timing: self.source_timing,
         })
     }
 
@@ -86,9 +95,10 @@ impl Frame {
 }
 
 const DIFFERENCE: u8 = 24;
+const MIN_GLYPH_CONTRAST: u8 = 18;
 pub const REFERENCE_DOTS: usize = 5;
 const MAX_DOTS_PER_TILE: usize = 512;
-const MAX_BLOCKS_PER_TILE: usize = 512;
+const TEXT_MARGIN_Y: usize = 4;
 
 #[derive(Clone, Copy)]
 struct Dot {
@@ -98,15 +108,62 @@ struct Dot {
     height: usize,
 }
 
-fn components(before: &Frame, after: &Frame) -> (Vec<Dot>, Vec<Dot>) {
-    let mut dots = Vec::new();
-    let mut blocks = Vec::new();
-    // Analyze zones independently so a scrolling panel cannot exhaust a
-    // global change budget. The margin keeps glyphs intact at zone boundaries.
+#[derive(Clone, Copy)]
+struct Component {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+    area: usize,
+    parent: usize,
+}
+
+fn root(components: &mut [Component], mut index: usize) -> usize {
+    while components[index].parent != index {
+        let parent = components[index].parent;
+        components[index].parent = components[parent].parent;
+        index = parent;
+    }
+    index
+}
+
+fn join(components: &mut [Component], a: usize, b: usize) {
+    let a = root(components, a);
+    let b = root(components, b);
+    if a == b {
+        return;
+    }
+    // Attach the smaller component to keep the tree shallow.
+    let (larger, smaller) = if components[a].area >= components[b].area {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let other = components[smaller];
+    components[smaller].parent = larger;
+    let component = &mut components[larger];
+    component.left = component.left.min(other.left);
+    component.top = component.top.min(other.top);
+    component.right = component.right.max(other.right);
+    component.bottom = component.bottom.max(other.bottom);
+    component.area += other.area;
+}
+
+struct Run {
+    left: usize,
+    right: usize,
+    component: usize,
+}
+
+fn components(before: &Frame, after: &Frame) -> Vec<Dot> {
+    // Tile ownership keeps busy zones from consuming the candidate budget.
+    // Overlap keeps small components intact at a tile boundary.
     const TILE: usize = 128;
     const MARGIN: usize = 48;
-    let mut changed = Vec::new();
-    let mut stack = Vec::new();
+    let mut dots = Vec::new();
+    let mut components = Vec::new();
+    let mut previous: Vec<Run> = Vec::new();
+    let mut current = Vec::new();
     for y in (0..before.height).step_by(TILE) {
         for x in (0..before.width).step_by(TILE) {
             let owner = Roi {
@@ -119,77 +176,78 @@ fn components(before: &Frame, after: &Frame) -> (Vec<Dot>, Vec<Dot>) {
             let top = y.saturating_sub(MARGIN);
             let right = (x + TILE + MARGIN).min(before.width);
             let bottom = (y + TILE + MARGIN).min(before.height);
-            let width = right - left;
-            let height = bottom - top;
-            changed.clear();
+            components.clear();
+            previous.clear();
             for row in top..bottom {
-                let start = row * before.width + left;
-                changed.extend(
-                    before.pixels[start..start + width]
-                        .iter()
-                        .zip(&after.pixels[start..start + width])
-                        .map(|(a, b)| a.abs_diff(*b) >= DIFFERENCE),
-                );
+                current.clear();
+                let start = row * before.width;
+                let a = &before.pixels[start + left..start + right];
+                let b = &after.pixels[start + left..start + right];
+                if a == b {
+                    previous.clear();
+                    continue;
+                }
+                let mut column = 0;
+                let mut runs = previous.as_slice();
+                while column < a.len() {
+                    if a[column].abs_diff(b[column]) < DIFFERENCE {
+                        column += 1;
+                        continue;
+                    }
+                    let run_left = column;
+                    column += 1;
+                    while column < a.len() && a[column].abs_diff(b[column]) >= DIFFERENCE {
+                        column += 1;
+                    }
+                    let run_left = left + run_left;
+                    let run_right = left + column;
+                    let index = components.len();
+                    components.push(Component {
+                        left: run_left,
+                        top: row,
+                        right: run_right,
+                        bottom: row + 1,
+                        area: run_right - run_left,
+                        parent: index,
+                    });
+                    // Exclusive endpoints can touch when two pixels are diagonally adjacent.
+                    runs = &runs[runs.partition_point(|run| run.right < run_left)..];
+                    for run in runs.iter().take_while(|run| run.left <= run_right) {
+                        join(&mut components, index, run.component);
+                    }
+                    current.push(Run {
+                        left: run_left,
+                        right: run_right,
+                        component: index,
+                    });
+                }
+                std::mem::swap(&mut previous, &mut current);
             }
 
             let dot_start = dots.len();
-            let block_start = blocks.len();
-            for start in 0..changed.len() {
-                if !changed[start] {
+            for (index, component) in components.iter().enumerate() {
+                if component.parent != index || component.area > 144 {
                     continue;
                 }
-                changed[start] = false;
-                stack.push(start);
-                let (mut min_x, mut min_y) = (start % width, start / width);
-                let (mut max_x, mut max_y) = (min_x, min_y);
-                let mut area = 0;
-                while let Some(index) = stack.pop() {
-                    let (col, row) = (index % width, index / width);
-                    min_x = min_x.min(col);
-                    max_x = max_x.max(col);
-                    min_y = min_y.min(row);
-                    max_y = max_y.max(row);
-                    area += 1;
-                    for yy in row.saturating_sub(1)..=(row + 1).min(height - 1) {
-                        for xx in col.saturating_sub(1)..=(col + 1).min(width - 1) {
-                            let next = yy * width + xx;
-                            if changed[next] {
-                                changed[next] = false;
-                                stack.push(next);
-                            }
-                        }
-                    }
-                }
                 let bounds = Dot {
-                    x: left + min_x,
-                    y: top + min_y,
-                    width: max_x - min_x + 1,
-                    height: max_y - min_y + 1,
+                    x: component.left,
+                    y: component.top,
+                    width: component.right - component.left,
+                    height: component.bottom - component.top,
                 };
-                // Ignore clipped components rather than treating the edge of
-                // a large repaint as a new punctuation mark.
+                // Ignore clipped components at the outside of a tile's overlap.
                 if !owner.contains(bounds.x, bounds.y)
-                    || (min_x == 0 && left > 0)
-                    || (max_x + 1 == width && right < before.width)
-                    || (min_y == 0 && top > 0)
-                    || (max_y + 1 == height && bottom < before.height)
+                    || (component.left == left && left > 0)
+                    || (component.right == right && right < before.width)
+                    || (component.top == top && top > 0)
+                    || (component.bottom == bottom && bottom < before.height)
                 {
                     continue;
                 }
                 let (w, h) = (bounds.width, bounds.height);
-                if w <= 100
-                    && h <= 96
-                    && (h >= 7 || w >= 6)
-                    && blocks.len() - block_start < MAX_BLOCKS_PER_TILE
-                {
-                    // A blinking caret and the first glyph can form one diff
-                    // component. Validate the caret in the original image later.
-                    blocks.push(bounds);
-                }
-                if area <= 144 && w <= h * 3 && h <= w * 3 && area * 2 >= w * h {
+                if w <= h * 3 && h <= w * 3 && component.area * 2 >= w * h {
                     if dots.len() - dot_start >= MAX_DOTS_PER_TILE {
                         dots.truncate(dot_start);
-                        blocks.truncate(block_start);
                         break;
                     }
                     dots.push(bounds);
@@ -198,8 +256,7 @@ fn components(before: &Frame, after: &Frame) -> (Vec<Dot>, Vec<Dot>) {
         }
     }
     dots.sort_unstable_by_key(|dot| (dot.x, dot.y));
-    blocks.sort_unstable_by_key(|block| block.x);
-    (dots, blocks)
+    dots
 }
 
 pub struct Calibration {
@@ -207,16 +264,18 @@ pub struct Calibration {
     pitch: f64,
     dot: Dot,
     foreground: Vec<(usize, usize, u8, u8)>,
+    fringe: u8,
     baseline: Frame,
+    background: u8,
     confirmed: Vec<usize>,
     pub capacity: usize,
 }
 
 #[derive(PartialEq, Eq, Debug)]
-pub enum Cell {
-    Blank,
-    Dot(usize),
-    Unexpected,
+pub enum DotMatch {
+    Present(usize),
+    Absent,
+    Uncertain,
 }
 
 impl Calibration {
@@ -224,103 +283,126 @@ impl Calibration {
         before: &Frame,
         after: &Frame,
         batch_limit: usize,
-        checkpoints: &[Option<&Frame>],
+        checkpoints: &[&Frame],
     ) -> Result<Self> {
         ensure!(
             before.width == after.width && before.height == after.height,
             "capture geometry changed during calibration"
         );
-        let (dots, blocks) = components(before, after);
+        let dots = components(before, after);
+        // The component list is ordered by x, so each row supports binary searches.
+        let mut rows = vec![Vec::new(); before.height];
+        for dot in &dots {
+            rows[dot.y].push(*dot);
+        }
         let mut candidates = Vec::new();
-        let mut block_candidates = Vec::new();
-        for (i, first) in dots.iter().enumerate() {
-            for second in dots[i + 1..]
-                .iter()
-                .take_while(|second| second.x - first.x <= 100)
-            {
+        let mut suffix_candidates = Vec::new();
+        for first in dots {
+            let nearby_rows =
+                &rows[first.y.saturating_sub(1)..=(first.y + 1).min(before.height - 1)];
+            let nearby_dots = |left, right| {
+                nearby_rows.iter().flat_map(move |row| {
+                    let start = row.partition_point(|dot| dot.x < left);
+                    row[start..].iter().take_while(move |dot| dot.x <= right)
+                })
+            };
+            for second in nearby_dots(first.x + first.width + 1, first.x + 100) {
                 let pitch = second.x - first.x;
-                if !(first.width + 1..=100).contains(&pitch) {
+                if !similar(&first, second) {
                     continue;
                 }
-                let mut sequence = vec![*first, *second];
-                if !similar(first, second) {
-                    continue;
-                }
+                let mut last = second.x;
+                let mut count = 2;
                 for index in 2..REFERENCE_DOTS {
                     let expected = first.x + pitch * index;
                     let tolerance = index.div_ceil(2);
-                    let start =
-                        dots.partition_point(|dot| dot.x < expected.saturating_sub(tolerance));
-                    let mut matches = dots[start..]
-                        .iter()
-                        .take_while(|dot| dot.x <= expected + tolerance)
-                        .filter(|dot| dot.x > sequence[index - 1].x && similar(first, dot));
+                    let mut matches = nearby_dots(
+                        expected.saturating_sub(tolerance).max(last + 1),
+                        expected + tolerance,
+                    )
+                    .filter(|dot| similar(&first, dot));
                     let Some(dot) = matches.next() else { break };
                     if matches.next().is_some() {
                         break;
                     }
-                    sequence.push(*dot);
+                    last = dot.x;
+                    count += 1;
                 }
-                if sequence.len() == REFERENCE_DOTS {
-                    candidates.push((*first, (sequence[4].x - first.x) as f64 / 4.0, None));
-                } else if sequence.len() == REFERENCE_DOTS - 1 {
-                    let pitch = (sequence[3].x - first.x) as f64 / 3.0;
+                if count == REFERENCE_DOTS {
+                    candidates.push((first, (last - first.x) as f64 / 4.0, *second));
+                } else if count == REFERENCE_DOTS - 1 {
+                    // The initial diff may merge the first period with another change.
+                    // Use the four visible periods to predict it and check the final pixels.
+                    let pitch = (last - first.x) as f64 / 3.0;
                     let Some(x) = first.x.checked_sub(pitch.round() as usize) else {
                         continue;
                     };
-                    for x in x.saturating_sub(1)..=x + 1 {
-                        let dot = Dot { x, ..*first };
-                        let min_x = x.saturating_sub(pitch.ceil() as usize + 2);
-                        let start = blocks.partition_point(|block| block.x < min_x);
-                        for &block in blocks[start..].iter().take_while(|block| block.x <= x) {
-                            if let Some(caret) =
-                                initial_caret(before, after, dot, *first, pitch, block)
-                            {
-                                block_candidates.push((dot, pitch, Some((caret, first.x))));
-                            }
-                        }
-                    }
+                    suffix_candidates.push((Dot { x, ..first }, pitch, first));
                 }
             }
         }
-        candidates.extend(block_candidates);
+        candidates.extend(suffix_candidates);
         if candidates.is_empty() {
             anyhow::bail!("no row of five evenly spaced periods was visible");
         }
-        let mut accepted = None;
-        for (dot, pitch, initial_block) in candidates {
-            let Ok(pattern) =
-                Self::from_candidate(before, after, batch_limit, dot, pitch, initial_block)
+        let mut accepted: Option<(usize, Self)> = None;
+        for (dot, pitch, sample) in candidates {
+            let Ok(mut pattern) =
+                Self::from_candidate(before, batch_limit, dot, pitch, after, sample)
             else {
                 continue;
             };
-            if !checkpoints.is_empty() && !pattern.confirms_progress(checkpoints)? {
+            let reference = after.crop(pattern.roi)?;
+            for index in 0..REFERENCE_DOTS {
+                let DotMatch::Present(x) = pattern.detect_dot(&reference, index) else {
+                    break;
+                };
+                pattern.record_dot(x);
+            }
+            if pattern.confirmed.len() != REFERENCE_DOTS
+                || matches!(
+                    pattern.detect_dot(&pattern.baseline, 0),
+                    DotMatch::Present(_)
+                )
+                || (!checkpoints.is_empty() && !pattern.confirms_progress(checkpoints)?)
+            {
                 continue;
             }
-            ensure!(
-                accepted.is_none(),
-                "more than one row matches the calibration input"
-            );
-            accepted = Some(pattern);
+            let row = pattern.roi.y + pattern.dot.y;
+            if let Some((accepted_row, existing)) = &accepted {
+                // Antialiasing can shift the matched edge of the same glyph by a pixel.
+                ensure!(
+                    row.abs_diff(*accepted_row) <= 1
+                        && existing
+                            .confirmed
+                            .iter()
+                            .zip(&pattern.confirmed)
+                            .all(|(a, b)| (existing.roi.x + a).abs_diff(pattern.roi.x + b) <= 1),
+                    "more than one row matches the calibration input"
+                );
+                continue;
+            }
+            accepted = Some((row, pattern));
         }
-        accepted.context("no visible row could be confirmed as the five typed periods")
+        accepted
+            .map(|(_, pattern)| pattern)
+            .context("no visible row could be confirmed as the five typed periods")
     }
 
     fn from_candidate(
         before: &Frame,
-        after: &Frame,
         batch_limit: usize,
         dot: Dot,
         pitch: f64,
-        initial_block: Option<(Dot, usize)>,
+        after: &Frame,
+        sample: Dot,
     ) -> Result<Self> {
-        let sample = initial_block.map_or(dot.x, |(_, sample)| sample);
-        let offset = sample - dot.x;
-        let foreground: Vec<(usize, usize, u8, u8)> = (0..dot.height)
-            .flat_map(|y| (0..dot.width).map(move |x| (x, y)))
+        let background = before.pixel(sample.x, sample.y);
+        let foreground: Vec<(usize, usize, u8, u8)> = (0..sample.height)
+            .flat_map(|y| (0..sample.width).map(move |x| (x, y)))
             .filter_map(|(x, y)| {
-                let old = before.pixel(sample + x, dot.y + y);
-                let new = after.pixel(sample + x, dot.y + y);
+                let old = before.pixel(sample.x + x, sample.y + y);
+                let new = after.pixel(sample.x + x, sample.y + y);
                 (old.abs_diff(new) >= DIFFERENCE).then_some((x, y, old, new))
             })
             .collect();
@@ -328,45 +410,42 @@ impl Calibration {
             !foreground.is_empty(),
             "calibration glyph has no visible foreground"
         );
+        let dot = Dot {
+            width: sample.width,
+            height: sample.height,
+            ..dot
+        };
         let capacity = (0..batch_limit.max(REFERENCE_DOTS))
             .take_while(|&index| {
                 let x = dot.x + (index as f64 * pitch).round() as usize;
                 x + dot.width + pitch.ceil() as usize <= before.width
-                    && foreground.iter().all(|&(dx, dy, bg, _)| {
-                        let x = x + dx;
-                        let y = dot.y + dy;
-                        let source =
-                            x + if initial_block.is_some_and(|(block, _)| block.contains(x, y)) {
-                                offset
-                            } else {
-                                0
-                            };
-                        before.pixel(source, y).abs_diff(bg) < DIFFERENCE
-                    })
+                    && dot.y + dot.height <= before.height
+                    && (index == 0
+                        || foreground.iter().all(|&(dx, dy, bg, _)| {
+                            before.pixel(x + dx, dot.y + dy).abs_diff(bg) < DIFFERENCE
+                        }))
             })
             .count();
         ensure!(
             capacity >= REFERENCE_DOTS,
-            "leave space for all five calibration periods to the right of the caret"
+            "leave space for all five calibration periods"
         );
         let left = dot.x.saturating_sub(32);
-        let top = dot.y.saturating_sub(32);
+        let top = dot.y.saturating_sub(TEXT_MARGIN_Y);
         let right = (dot.x + ((capacity + 1) as f64 * pitch).ceil() as usize + 2).min(before.width);
-        let bottom = (dot.y + dot.height + 32).min(before.height);
+        let bottom = (dot.y + dot.height + TEXT_MARGIN_Y).min(before.height);
         let roi = Roi {
             x: left,
             y: top,
             width: right - left,
             height: bottom - top,
         };
-        let mut baseline = before.crop(roi)?;
-        if let Some((block, _)) = initial_block {
-            for y in block.y.max(top)..(block.y + block.height).min(bottom) {
-                for x in block.x.max(left)..(block.x + block.width).min(right) {
-                    baseline.pixels[(y - top) * roi.width + x - left] = before.pixel(x + offset, y);
-                }
-            }
-        }
+        let fringe = foreground
+            .iter()
+            .map(|&(_, _, bg, fg)| bg.abs_diff(fg))
+            .max()
+            .unwrap_or(0)
+            / 5;
         Ok(Self {
             roi,
             pitch,
@@ -376,35 +455,31 @@ impl Calibration {
                 ..dot
             },
             foreground,
-            baseline,
+            fringe,
+            baseline: before.crop(roi)?,
+            background,
             confirmed: Vec::with_capacity(capacity),
             capacity,
         })
     }
 
-    fn confirms_progress(&self, checkpoints: &[Option<&Frame>]) -> Result<bool> {
-        let mut last = 0;
-        let mut advances = 0;
+    fn confirms_progress(&self, checkpoints: &[&Frame]) -> Result<bool> {
         for (index, frame) in checkpoints.iter().enumerate() {
-            let Some(frame) = frame else { continue };
             let frame = frame.crop(self.roi)?;
             let count = (0..REFERENCE_DOTS)
-                .take_while(|&cell| matches!(self.cell(&frame, cell), Cell::Dot(_)))
+                .take_while(|&index| matches!(self.detect_dot(&frame, index), DotMatch::Present(_)))
                 .count();
-            // A popup containing punctuation can look like a finished row.
-            // Require two distinct prefixes, each seen before later keys.
-            if count > last
-                && count <= index + 1
-                && (count..REFERENCE_DOTS).all(|cell| self.cell(&frame, cell) == Cell::Blank)
+            if count <= index + 1
+                && count > 0
+                && (count..REFERENCE_DOTS).all(|index| {
+                    let state = self.detect_dot(&frame, index);
+                    state == DotMatch::Absent || (index == count && state == DotMatch::Uncertain)
+                })
             {
-                last = count;
-                advances += 1;
+                return Ok(true);
             }
         }
-        // A streamed desktop frame can be coalesced between key events. One
-        // observed prefix plus the final five-dot row still confirms input,
-        // while a static punctuation popup cannot advance with the keys.
-        Ok(advances >= 1)
+        Ok(false)
     }
 
     fn nominal_x(&self, index: usize) -> usize {
@@ -425,6 +500,10 @@ impl Calibration {
 
     pub fn record_dot(&mut self, x: usize) {
         self.confirmed.push(x);
+    }
+
+    pub fn forget_last_dot(&mut self) {
+        self.confirmed.pop();
     }
 
     pub fn reset_positions(&mut self) {
@@ -453,82 +532,29 @@ impl Calibration {
         })
     }
 
-    fn block_at(&self, frame: &Frame, cell: usize) -> Option<Dot> {
-        let x = self.x(cell);
-        let top = self.dot.y.checked_sub(2)?;
-        let width = self.pitch.round() as usize;
-        if width < 4 || x + self.dot.width > frame.width {
-            return None;
-        }
-        for left in x.saturating_sub(width - 1)..=x {
-            let color = frame.pixel(left, top);
-            let filled = |xx, yy| {
-                frame.pixel(xx, yy).abs_diff(color) < 12
-                    && self.baseline.pixel(xx, yy).abs_diff(color) >= DIFFERENCE
-            };
-            if !filled(left, top) || (left > 0 && filled(left - 1, top)) {
-                continue;
-            }
-            let right = (left..(left + width + 3).min(frame.width))
-                .take_while(|&xx| filled(xx, top))
-                .last()?
-                + 1;
-            if (right - left).abs_diff(width) > 2 || right < x + self.dot.width {
-                continue;
-            }
-            let solid = |yy| (left..right).all(|xx| filled(xx, yy));
-            let upper = (top.saturating_sub(48)..top)
-                .rev()
-                .take_while(|&yy| solid(yy))
-                .last()
-                .unwrap_or(top);
-            let bottom = (top + 1..(top + 48).min(frame.height))
-                .take_while(|&yy| solid(yy))
-                .last()
-                .unwrap_or(top)
-                + 1;
-            if bottom >= self.dot.y + self.dot.height
-                && bottom - upper >= 7
-                && self.dot.y - upper >= self.dot.height + 2
-            {
-                return Some(Dot {
-                    x: left,
-                    y: upper,
-                    width: right - left,
-                    height: bottom - upper,
-                });
-            }
-        }
-        None
-    }
-
-    pub fn cell(&self, frame: &Frame, index: usize) -> Cell {
+    pub fn detect_dot(&self, frame: &Frame, index: usize) -> DotMatch {
         let Some(area) = self.cell_bounds(frame, index) else {
-            return Cell::Unexpected;
+            return DotMatch::Uncertain;
         };
         let right = area.x + area.width;
         let bottom = area.y + area.height;
-        let background_at =
-            |x, y| frame.pixel(x, y).abs_diff(self.baseline.pixel(x, y)) < DIFFERENCE;
-        let mut changed_columns = (area.x..right)
-            .filter(|&x| (area.y..bottom).any(|y| !background_at(x, y)))
-            .peekable();
-        if changed_columns.peek().is_none() || self.block_at(frame, index).is_some() {
-            return Cell::Blank;
-        }
-        // A blinking thin caret changes one or two continuous columns.
-        let caret_top = area.y.saturating_sub(3);
-        if area.y - caret_top == 3
-            && changed_columns
-                .take(3)
-                .enumerate()
-                .all(|(column, x)| column < 2 && (caret_top..area.y).all(|y| !background_at(x, y)))
-        {
-            return Cell::Blank;
+        // Include the calibrated background and the local contrast in the blank check.
+        let mut darkest = self.background;
+        let mut lightest = self.background;
+        let is_blank = (area.y..bottom).all(|y| {
+            let row = y * frame.width;
+            frame.pixels[row + area.x..row + right]
+                .iter()
+                .all(|&pixel| {
+                    darkest = darkest.min(pixel);
+                    lightest = lightest.max(pixel);
+                    lightest - darkest < MIN_GLYPH_CONTRAST
+                })
+        });
+        if is_blank {
+            return DotMatch::Absent;
         }
 
-        // Match signed contrast against today's local background. The left and
-        // right edges must agree, and at least one horizontal edge must be clear.
         let center = self.x(index);
         for shift in std::iter::once(0).chain((1..=self.radius() as isize).flat_map(|d| [-d, d])) {
             let Some(x) = center.checked_add_signed(shift) else {
@@ -539,45 +565,30 @@ impl Calibration {
             }
             for y in [self.dot.y, area.y, bottom - self.dot.height] {
                 if self.matches_dot(frame, x, y) {
-                    return Cell::Dot(x);
+                    return DotMatch::Present(x);
                 }
             }
         }
 
-        // A line highlight can change brightness without adding any glyph.
-        if (area.y..bottom).all(|y| {
-            let bg = frame.pixel(area.x, y);
-            (area.x..right).all(|x| frame.pixel(x, y).abs_diff(bg) < 16)
-        }) {
-            return Cell::Blank;
-        }
-        Cell::Unexpected
+        DotMatch::Uncertain
     }
 
     fn matches_dot(&self, frame: &Frame, x: usize, y: usize) -> bool {
         let right = x + self.dot.width;
         let bottom = y + self.dot.height;
-        let fringe = self
-            .foreground
-            .iter()
-            .map(|&(_, _, bg, fg)| bg.abs_diff(fg))
-            .max()
-            .unwrap_or(0)
-            / 5;
-        let clear = |row| {
-            let background = frame.pixel(x, row);
-            let is_background = |x, y| frame.pixel(x, y).abs_diff(background) <= 18.max(fringe);
-            ((x..right).all(|col| is_background(col, row))
-                && (y..bottom).all(|row| is_background(x - 1, row) && is_background(right, row)))
-            .then_some(background)
+        let background = if y > 0 {
+            frame.pixel(x, y - 1)
+        } else {
+            frame.pixel(x - 1, y)
         };
-        let Some(background) = y
-            .checked_sub(1)
-            .and_then(clear)
-            .or_else(|| (bottom < frame.height).then(|| clear(bottom)).flatten())
-        else {
+        let is_background =
+            |x, y| frame.pixel(x, y).abs_diff(background) < DIFFERENCE.max(self.fringe);
+        if !(y..bottom).all(|row| is_background(x - 1, row) && is_background(right, row))
+            || (y > 0 && !(x..right).all(|col| is_background(col, y - 1)))
+            || (bottom < frame.height && !(x..right).all(|col| is_background(col, bottom)))
+        {
             return false;
-        };
+        }
         let matches = self
             .foreground
             .iter()
@@ -586,163 +597,51 @@ impl Calibration {
                 let pixel = frame.pixel(x + dx, y + dy);
                 let actual = i16::from(pixel) - i16::from(background);
                 expected.signum() == actual.signum()
-                    && actual.abs() >= 18.max(expected.abs() / 4)
-                    && pixel.abs_diff(self.baseline.pixel(x + dx, y + dy)) >= 16
+                    && actual.abs() >= i16::from(MIN_GLYPH_CONTRAST).max(expected.abs() / 4)
             })
             .count();
         matches * 4 >= self.foreground.len() * 3
     }
 
-    pub fn matches_backspace(&self, before: &Frame, after: &Frame, removed: usize) -> bool {
-        if before.width != after.width || before.height != after.height {
-            return false;
-        }
-        // Only the deleted glyph and the old/new caret should change.
-        let mut left = self
-            .x(removed)
-            .saturating_sub(self.pitch.ceil() as usize - 1);
-        let mut right = (self.x(removed + 1) + self.dot.width + 2).min(after.width);
-        for caret in [
-            self.block_at(before, removed + 1),
-            self.block_at(after, removed),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            left = left.min(caret.x);
-            right = right.max(caret.x + caret.width);
-        }
-        before
-            .pixels
-            .iter()
-            .zip(&after.pixels)
-            .enumerate()
-            .all(|(index, (a, b))| {
-                let x = index % after.width;
-                let y = index / after.width;
-                (left..right).contains(&x)
-                    || !self.text_rows(after).contains(&y)
-                    || a.abs_diff(*b) < DIFFERENCE
-            })
+    pub fn matches_baseline(&self, frame: &Frame) -> bool {
+        frame.width == self.baseline.width
+            && frame.height == self.baseline.height
+            && frame.pixels == self.baseline.pixels
     }
 
-    pub fn glyph_area_restored(&self, before: &Frame, frame: &Frame, cell: usize) -> bool {
-        if let (Some(old), Some(new)) =
-            (self.block_at(before, cell + 1), self.block_at(frame, cell))
-            && old.x > new.x
-            && old.y.abs_diff(new.y) <= 1
-            && old.width.abs_diff(new.width) <= 1
-            && old.height.abs_diff(new.height) <= 1
-            && before
-                .pixel(old.x, old.y)
-                .abs_diff(frame.pixel(new.x, new.y))
-                < 12
-            && self.block_at(frame, cell + 1).is_none()
-        {
-            return true;
-        }
-        let Some(area) = self.cell_bounds(frame, cell) else {
-            return false;
-        };
-        (area.y..area.y + area.height).all(|y| {
-            (area.x..area.x + area.width)
-                .all(|x| frame.pixel(x, y).abs_diff(self.baseline.pixel(x, y)) < DIFFERENCE)
-        })
-    }
-
-    fn text_rows(&self, frame: &Frame) -> std::ops::Range<usize> {
-        self.dot.y.saturating_sub(4)..(self.dot.y + self.dot.height + 4).min(frame.height)
-    }
-
-    pub fn line_visible(&self, frame: &Frame, caret: usize) -> bool {
+    pub fn surroundings_match(&self, frame: &Frame) -> bool {
         if frame.width != self.baseline.width || frame.height != self.baseline.height {
             return false;
         }
-        let block = self.block_at(frame, caret);
-        let left = self.dot.x.saturating_sub(2);
-        let right = (self.x(self.capacity) + self.dot.width + self.radius() + 1).min(frame.width);
+        self.matches_margins(&self.baseline, frame, 2)
+    }
+
+    pub fn preserves_surroundings(&self, before: &Frame, after: &Frame) -> bool {
+        self.matches_margins(before, after, 0)
+    }
+
+    fn matches_margins(&self, before: &Frame, after: &Frame, allowed_changes: usize) -> bool {
+        let left = self.x(0).saturating_sub((self.pitch / 2.0).ceil() as usize);
+        let right = (self.x(self.capacity) + self.dot.width + self.radius() + 1).min(after.width);
         // Check the original text and margins around the measured line.
         // Changes above or below that strip can be editor chrome or animation.
-        self.text_rows(frame).all(|y| {
-            let changes = (0..left)
-                .chain(right..frame.width)
-                .filter(|&x| {
-                    !block.is_some_and(|block| block.contains(x, y))
-                        && frame.pixel(x, y).abs_diff(self.baseline.pixel(x, y)) >= DIFFERENCE
-                })
-                .take(3)
+        let mut rows = self.dot.y.saturating_sub(TEXT_MARGIN_Y)
+            ..(self.dot.y + self.dot.height + TEXT_MARGIN_Y).min(after.height);
+        rows.all(|y| {
+            let row = y * after.width;
+            let end = row + after.width;
+            let a = &before.pixels[row..end];
+            let b = &after.pixels[row..end];
+            let changes = [0..left, right..after.width]
+                .into_iter()
+                .filter(|range| a[range.clone()] != b[range.clone()])
+                .flat_map(|range| a[range.clone()].iter().zip(&b[range]))
+                .filter(|(a, b)| a.abs_diff(**b) >= DIFFERENCE)
+                .take(allowed_changes + 1)
                 .count();
-            changes <= 2
+            changes <= allowed_changes
         })
     }
-}
-
-impl Dot {
-    fn contains(self, x: usize, y: usize) -> bool {
-        x >= self.x && x - self.x < self.width && y >= self.y && y - self.y < self.height
-    }
-}
-
-fn initial_caret(
-    before: &Frame,
-    after: &Frame,
-    dot: Dot,
-    sample: Dot,
-    pitch: f64,
-    changed: Dot,
-) -> Option<Dot> {
-    let offset = sample.x - dot.x;
-    let width = pitch.round() as usize;
-    if changed.x + changed.width + offset > before.width
-        || changed.width > width + 3
-        || !changed.contains(dot.x, dot.y)
-    {
-        return None;
-    }
-    // The difference can contain both the erased caret and the new period.
-    // Isolate the caret from the before-frame using its untouched neighbor.
-    let mut original = (changed.y..changed.y + changed.height).flat_map(|y| {
-        (changed.x..changed.x + changed.width)
-            .filter(move |&x| {
-                before.pixel(x, y).abs_diff(before.pixel(x + offset, y)) >= DIFFERENCE
-            })
-            .map(move |x| (x, y))
-    });
-    let (mut left, mut top) = original.next()?;
-    let (mut right, mut bottom) = (left, top);
-    let mut pixels = 1;
-    for (x, y) in original {
-        left = left.min(x);
-        right = right.max(x);
-        top = top.min(y);
-        bottom = bottom.max(y);
-        pixels += 1;
-    }
-    let caret = Dot {
-        x: left,
-        y: top,
-        width: right - left + 1,
-        height: bottom - top + 1,
-    };
-    let tall = caret.height >= dot.height + 3
-        && caret.y <= dot.y
-        && (caret.width <= 3 || caret.width.abs_diff(width) <= 2);
-    let underline = caret.height <= 4
-        && caret.width.abs_diff(width) <= 2
-        && caret.y >= dot.y
-        && caret.y <= dot.y + dot.height + 2;
-    if (!tall && !underline) || pixels * 4 < caret.width * caret.height * 3 {
-        return None;
-    }
-    let same_glyph = (0..dot.height).all(|dy| {
-        (0..dot.width).all(|dx| {
-            after
-                .pixel(dot.x + dx, dot.y + dy)
-                .abs_diff(after.pixel(sample.x + dx, sample.y + dy))
-                < DIFFERENCE
-        })
-    });
-    same_glyph.then_some(caret)
 }
 
 fn similar(left: &Dot, right: &Dot) -> bool {
@@ -765,6 +664,7 @@ mod tests {
             read_ns: 0,
             dropped: 0,
             screen_refresh_hz: None,
+            source_timing: None,
         }
     }
 
@@ -796,11 +696,14 @@ mod tests {
             for index in 0..5 {
                 mark_rect(&mut after, 8 + index * 7, 8, 1, 3, foreground);
             }
-            let checkpoints = checkpoints.iter().map(Some).collect::<Vec<_>>();
+            let checkpoints = checkpoints.iter().collect::<Vec<_>>();
             let pattern = Calibration::detect(&before, &after, 20, &checkpoints).unwrap();
             let sample = after.crop(pattern.roi).unwrap();
             for index in 0..5 {
-                assert!(matches!(pattern.cell(&sample, index), Cell::Dot(_)));
+                assert!(matches!(
+                    pattern.detect_dot(&sample, index),
+                    DotMatch::Present(_)
+                ));
             }
         }
     }
@@ -817,19 +720,39 @@ mod tests {
             assert_eq!(pattern.capacity, 10);
             let before = before.crop(pattern.roi).unwrap();
             let mut after = after.crop(pattern.roi).unwrap();
-            assert_eq!(pattern.cell(&before, 0), Cell::Blank);
-            assert!(matches!(pattern.cell(&after, 0), Cell::Dot(_)));
-            for row in 4..15 {
+            assert_eq!(pattern.detect_dot(&before, 0), DotMatch::Absent);
+            assert!(matches!(
+                pattern.detect_dot(&after, 0),
+                DotMatch::Present(_)
+            ));
+            for row in 0..after.height {
                 after.pixels[row * after.width + 48] = fg;
             }
-            assert_eq!(pattern.cell(&after, 5), Cell::Blank);
-            assert!(pattern.line_visible(&after, 5));
-            after.pixels[..180].fill(fg);
-            assert!(pattern.line_visible(&after, 5));
-            let start = 10 * after.width;
+            assert_eq!(pattern.detect_dot(&after, 5), DotMatch::Uncertain);
+            assert!(pattern.surroundings_match(&after));
+            let start = (10 - pattern.roi.y) * after.width;
             after.pixels[start..start + 8].fill(fg);
-            assert!(!pattern.line_visible(&after, 5));
+            assert!(!pattern.surroundings_match(&after));
         }
+    }
+
+    #[test]
+    fn joins_adjacent_runs_across_a_tile_corner() {
+        let mut before = blank(20);
+        before.width = 160;
+        before.height = 160;
+        before.pixels.resize(160 * 160, 20);
+        let mut after = before.clone();
+        mark_rect(&mut after, 125, 127, 3, 1, 230);
+        mark_rect(&mut after, 128, 128, 2, 1, 230);
+        mark_rect(&mut after, 126, 129, 3, 1, 230);
+        mark_rect(&mut after, 132, 130, 2, 2, 230);
+        let dots = components(&before, &after);
+        let bounds: Vec<_> = dots
+            .iter()
+            .map(|dot| (dot.x, dot.y, dot.width, dot.height))
+            .collect();
+        assert_eq!(bounds, [(125, 127, 5, 3), (132, 130, 2, 2)]);
     }
 
     #[test]
@@ -843,6 +766,7 @@ mod tests {
             read_ns: 0,
             dropped: 0,
             screen_refresh_hz: None,
+            source_timing: None,
         };
         let mut after = before.clone();
         for row in 0..10 {
@@ -851,7 +775,7 @@ mod tests {
             }
         }
 
-        let (dots, _) = components(&before, &after);
+        let dots = components(&before, &after);
         assert_eq!(dots.len(), 140);
     }
 
@@ -866,6 +790,7 @@ mod tests {
             read_ns: 0,
             dropped: 0,
             screen_refresh_hz: None,
+            source_timing: None,
         };
         for row in 0..10 {
             for column in 0..14 {
@@ -886,7 +811,7 @@ mod tests {
             frame
         };
         let checkpoints = (1..REFERENCE_DOTS).map(paint_terminal).collect::<Vec<_>>();
-        let checkpoint_refs = checkpoints.iter().map(Some).collect::<Vec<_>>();
+        let checkpoint_refs = checkpoints.iter().collect::<Vec<_>>();
         let final_frame = paint_terminal(REFERENCE_DOTS);
 
         let pattern = Calibration::detect(&before, &final_frame, 24, &checkpoint_refs).unwrap();
@@ -904,8 +829,11 @@ mod tests {
         let mut sample = before.clone();
         mark(&mut sample, 62, 10, 255);
         let sample = sample.crop(pattern.roi).unwrap();
-        assert!(matches!(pattern.cell(&sample, 7), Cell::Dot(_)));
-        assert_eq!(pattern.cell(&sample, 6), Cell::Blank);
+        assert!(matches!(
+            pattern.detect_dot(&sample, 7),
+            DotMatch::Present(_)
+        ));
+        assert_eq!(pattern.detect_dot(&sample, 6), DotMatch::Absent);
     }
 
     #[test]
@@ -919,6 +847,7 @@ mod tests {
             read_ns: 0,
             dropped: 0,
             screen_refresh_hz: None,
+            source_timing: None,
         };
         let (x, y) = (710, 930);
         for distance in [8, 16, 24] {
@@ -935,15 +864,18 @@ mod tests {
         let before = before.crop(pattern.roi).unwrap();
         let after = after.crop(pattern.roi).unwrap();
         for cell in 0..5 {
-            assert!(matches!(pattern.cell(&after, cell), Cell::Dot(_)));
-            assert_eq!(pattern.cell(&before, cell), Cell::Blank);
+            assert!(matches!(
+                pattern.detect_dot(&after, cell),
+                DotMatch::Present(_)
+            ));
+            assert_eq!(pattern.detect_dot(&before, cell), DotMatch::Absent);
         }
-        assert!(pattern.line_visible(&before, 0));
+        assert!(pattern.surroundings_match(&before));
         assert_eq!(before.pixel(x - 8 - pattern.roi.x, y - pattern.roi.y), 230);
     }
 
     #[test]
-    fn recognizes_a_filled_block_caret_in_both_blink_phases() {
+    fn distinguishes_periods_from_solid_obstructions() {
         for (bg, fg) in [(18, 235), (242, 17)] {
             let paint_caret = |frame: &mut Frame, left| {
                 for row in 2..14 {
@@ -969,9 +901,12 @@ mod tests {
                     let mut running = after.clone();
                     paint_caret(&mut running, 64);
                     let running = running.crop(pattern.roi).unwrap();
-                    assert!(pattern.line_visible(&running, 5));
+                    assert!(pattern.surroundings_match(&running));
                     for index in 0..5 {
-                        assert!(matches!(pattern.cell(&running, index), Cell::Dot(_)));
+                        assert!(matches!(
+                            pattern.detect_dot(&running, index),
+                            DotMatch::Present(_)
+                        ));
                     }
                     let mut cleaned = after;
                     for row in 2..14 {
@@ -979,12 +914,14 @@ mod tests {
                         cleaned.pixels[start..start + 16].fill(bg);
                     }
                     paint_caret(&mut cleaned, 56);
-                    let cleaned = cleaned.crop(pattern.roi).unwrap();
-                    assert_eq!(pattern.cell(&cleaned, 4), Cell::Blank);
-                    assert!(pattern.line_visible(&cleaned, 4));
-                    assert!(pattern.matches_backspace(&running, &cleaned, 4));
-                    assert!(pattern.glyph_area_restored(&running, &cleaned, 4));
-                    assert!(!pattern.glyph_area_restored(&cleaned, &cleaned, 4));
+                    let mut cleaned = cleaned.crop(pattern.roi).unwrap();
+                    assert_eq!(pattern.detect_dot(&cleaned, 4), DotMatch::Uncertain);
+                    assert!(pattern.surroundings_match(&cleaned));
+                    for row in 0..cleaned.height {
+                        let start = row * cleaned.width + 56 - pattern.roi.x;
+                        cleaned.pixels[start..start + 8].fill(bg);
+                    }
+                    assert_eq!(pattern.detect_dot(&cleaned, 4), DotMatch::Absent);
                     assert_eq!(cleaned.pixel(18 - pattern.roi.x, 10 - pattern.roi.y), fg);
                 }
             }
@@ -1002,6 +939,7 @@ mod tests {
             read_ns: 0,
             dropped: 0,
             screen_refresh_hz: None,
+            source_timing: None,
         };
         mark(&mut before, 18, 28, 210);
         let mut reference = before.clone();
@@ -1010,6 +948,7 @@ mod tests {
         }
         let mut pattern = Calibration::detect(&before, &reference, 24, &[]).unwrap();
         let roi = pattern.roi;
+        pattern.reset_positions();
         let mut image = before;
         for (index, x) in [40, 48, 56, 64, 72, 81, 90, 99, 108, 117, 126, 135]
             .into_iter()
@@ -1024,14 +963,16 @@ mod tests {
             }
             mark(&mut image, x, 29, 119);
             let frame = image.crop(roi).unwrap();
-            assert!(pattern.line_visible(&frame, index + 1));
+            assert!(pattern.surroundings_match(&frame));
             assert_eq!(
-                pattern.cell(&frame, index),
-                Cell::Dot(x - roi.x),
+                pattern.detect_dot(&frame, index),
+                DotMatch::Present(x - roi.x),
                 "cell {index}"
             );
             pattern.record_dot(x - roi.x);
-            assert!((0..=index).all(|i| matches!(pattern.cell(&frame, i), Cell::Dot(_))));
+            assert!(
+                (0..=index).all(|i| matches!(pattern.detect_dot(&frame, i), DotMatch::Present(_)))
+            );
         }
 
         let next = pattern.x(12) + roi.x;
@@ -1040,7 +981,10 @@ mod tests {
             image.pixels[start..start + 3].fill(119);
         }
         let obstruction = image.crop(roi).unwrap();
-        assert!(!matches!(pattern.cell(&obstruction, 12), Cell::Dot(_)));
+        assert!(!matches!(
+            pattern.detect_dot(&obstruction, 12),
+            DotMatch::Present(_)
+        ));
     }
 
     #[test]
@@ -1054,6 +998,7 @@ mod tests {
             read_ns: 0,
             dropped: 0,
             screen_refresh_hz: None,
+            source_timing: None,
         };
         let mut frames = Vec::new();
         for count in 1..=REFERENCE_DOTS {
@@ -1073,7 +1018,7 @@ mod tests {
             }
             frames.push(frame);
         }
-        let checkpoints: Vec<_> = frames[..REFERENCE_DOTS - 1].iter().map(Some).collect();
+        let checkpoints: Vec<_> = frames[..REFERENCE_DOTS - 1].iter().collect();
         let pattern = Calibration::detect(&baseline, &frames[4], 24, &checkpoints).unwrap();
         assert_eq!(pattern.roi.x + pattern.dot.x, 123);
         assert_eq!(pattern.roi.y + pattern.dot.y, 127);
@@ -1086,7 +1031,7 @@ mod tests {
         for i in 0..REFERENCE_DOTS {
             mark(&mut after, 8 + 8 * i, 10, 230);
         }
-        let checkpoints = [Some(&before), Some(&before), Some(&before), Some(&before)];
+        let checkpoints = [&before; REFERENCE_DOTS - 1];
         assert!(Calibration::detect(&before, &after, 24, &checkpoints).is_err());
     }
 
@@ -1099,7 +1044,7 @@ mod tests {
         for i in 0..REFERENCE_DOTS {
             mark(&mut after, 8 + 8 * i, 10, 230);
         }
-        let pattern = Calibration::detect(&before, &after, 24, &[Some(&prefix)]).unwrap();
+        let pattern = Calibration::detect(&before, &after, 24, &[&prefix]).unwrap();
         assert_eq!(pattern.capacity, 10);
     }
 

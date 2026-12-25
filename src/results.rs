@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
     fs::{self, File, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
@@ -32,9 +32,12 @@ pub struct Sample {
     pub capture_gap_ns: Option<u64>,
     pub interval_ns: Option<u64>,
     pub dropped_frames: Option<u64>,
+    pub source_pts_ns: Option<i64>,
+    pub source_gap_ns: Option<u64>,
+    pub capture_dequeue_monotonic_ns: Option<i64>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Clone, Copy, Serialize, Debug)]
 pub struct Summary {
     pub valid: usize,
     pub failed: usize,
@@ -47,15 +50,20 @@ pub struct Summary {
 
 impl Summary {
     pub fn compute(samples: &[Sample]) -> Self {
-        let mut latencies: Vec<u64> = samples
+        let latencies: Vec<u64> = samples
             .iter()
             .filter(|sample| !sample.warmup && sample.status == Status::Ok)
             .filter_map(|sample| sample.latency_ns)
             .collect();
-        latencies.sort_unstable();
         let count = samples.iter().filter(|sample| !sample.warmup).count();
+        let failed = count - latencies.len();
+        Self::from_latencies(latencies, failed)
+    }
+
+    pub fn from_latencies(mut latencies: Vec<u64>, failed: usize) -> Self {
+        latencies.sort_unstable();
         let valid = latencies.len();
-        let failed = count - valid;
+        let count = valid + failed;
         let ms = |value: u64| value as f64 / 1_000_000.0;
         Self {
             valid,
@@ -72,7 +80,7 @@ impl Summary {
 }
 
 #[derive(Serialize)]
-pub struct Metadata<'a> {
+pub struct Metadata {
     pub schema_version: u32,
     pub platform: &'static str,
     pub desktop: Option<String>,
@@ -86,8 +94,8 @@ pub struct Metadata<'a> {
     pub batch_size: usize,
     pub roi: Option<Roi>,
     pub requested_roi: Option<Roi>,
-    pub error: Option<&'a str>,
-    pub summary: &'a Summary,
+    pub error: Option<String>,
+    pub summary: Summary,
 }
 
 pub struct Output {
@@ -151,31 +159,39 @@ impl Output {
         &self.csv_path
     }
 
-    pub fn write(self, samples: &[Sample], metadata: &Metadata<'_>) -> Result<()> {
-        let mut writer = csv::WriterBuilder::new()
-            .has_headers(false)
-            .from_writer(self.csv);
-        writer.write_record([
-            "sample_index",
-            "batch_index",
-            "warmup",
-            "status",
-            "send_ns",
-            "seen_ns",
-            "latency_ns",
-            "last_blank_ns",
-            "capture_read_ns",
-            "capture_gap_ns",
-            "interval_ns",
-            "dropped_frames",
-        ])?;
-        for sample in samples {
-            writer.serialize(sample)?;
-        }
-        writer.flush()?;
+    pub fn write(self, samples: &[Sample], metadata: &Metadata) -> Result<()> {
+        write_samples(self.csv, samples)?;
         serde_json::to_writer_pretty(self.json, metadata)?;
         Ok(())
     }
+}
+
+pub(crate) fn write_samples(output: impl Write, samples: &[Sample]) -> Result<()> {
+    let mut writer = csv::WriterBuilder::new()
+        .has_headers(false)
+        .from_writer(output);
+    writer.write_record([
+        "sample_index",
+        "batch_index",
+        "warmup",
+        "status",
+        "send_ns",
+        "seen_ns",
+        "latency_ns",
+        "last_blank_ns",
+        "capture_read_ns",
+        "capture_gap_ns",
+        "interval_ns",
+        "dropped_frames",
+        "source_pts_ns",
+        "source_gap_ns",
+        "capture_dequeue_monotonic_ns",
+    ])?;
+    for sample in samples {
+        writer.serialize(sample)?;
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -223,6 +239,9 @@ mod tests {
             capture_gap_ns: None,
             interval_ns: None,
             dropped_frames: None,
+            source_pts_ns: None,
+            source_gap_ns: None,
+            capture_dequeue_monotonic_ns: None,
         };
         let result = Summary::compute(&[
             sample(Status::Ok, Some(1_000_000), false),

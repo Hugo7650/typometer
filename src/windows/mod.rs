@@ -170,6 +170,7 @@ pub async fn measure(
 ) -> Result<()> {
     // SAFETY: GetForegroundWindow returns an opaque HWND without transferring ownership.
     let console = unsafe { GetForegroundWindow() };
+    let mut active_capture = None;
     let run = async {
         interaction.confirm(settings.countdown).await?;
         if let Some(name) = foreground_application_name() {
@@ -177,14 +178,14 @@ pub async fn measure(
         }
         let mut keyboard = input::Input::new(console)?;
         let monitor = keyboard.monitor();
-        let mut capture = capture::start(monitor, roi)?;
+        let capture = active_capture.insert(capture::start(monitor, roi)?);
         *backend = Some("send-input");
         eprintln!(
             "Capturing the editor display ({}×{} at {},{}).",
             monitor.width, monitor.height, monitor.x, monitor.y
         );
         benchmark::run(
-            &mut capture,
+            capture,
             &mut keyboard,
             settings,
             Instant::now(),
@@ -194,11 +195,15 @@ pub async fn measure(
         )
         .await
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         stopped = cancelled(&mut cancel) => stopped,
         result = run => result,
+    };
+    if let Some(capture) = &active_capture {
+        interaction.finish_capture(capture);
     }
+    result
 }
 
 fn foreground_application_name() -> Option<String> {

@@ -19,7 +19,7 @@ jobs:
       - run: cargo fmt --all -- --check
 
   build:
-    name: Build checks (${{ matrix.os }})
+    name: Build and tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -34,5 +34,4 @@ jobs:
           sudo apt-get install --no-install-recommends -y \
             clang libclang-dev libfontconfig1-dev libpipewire-0.3-dev \
             libspa-0.2-dev libxkbcommon-dev pkg-config
-      - run: cargo check --locked
-      - run: cargo check --locked --features gui
+      - run: cargo test --locked

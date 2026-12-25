@@ -1,11 +1,8 @@
-#![cfg_attr(
-    all(windows, feature = "gui", not(debug_assertions)),
-    windows_subsystem = "windows"
-)]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod benchmark;
 mod capture;
-#[cfg(feature = "gui")]
+mod diagnostics;
 mod gui;
 mod input;
 mod interaction;
@@ -43,7 +40,6 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Open the Typometer desktop interface.
-    #[cfg(feature = "gui")]
     Gui,
     /// Measure typing latency in an editor on the target display.
     Run {
@@ -64,11 +60,18 @@ enum Command {
         countdown: u64,
         #[arg(long, default_value = "typometer.csv")]
         output: PathBuf,
+        /// Leave calibration and measurement periods on the line.
+        #[arg(long)]
+        no_cleanup: bool,
     },
     /// Read frame dimensions and optionally save a PNG to locate the ROI.
     Probe {
         #[arg(long)]
         snapshot: Option<PathBuf>,
+        /// Observe Wayland capture timing for this many seconds after the first frame.
+        #[cfg(target_os = "linux")]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
+        seconds: Option<u64>,
     },
 }
 
@@ -76,12 +79,6 @@ fn ns(duration: Duration) -> u64 {
     duration.as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
-#[cfg(feature = "gui")]
-fn open_gui() -> Result<()> {
-    gui::open()
-}
-
-#[cfg(feature = "gui")]
 fn gui_requested() -> bool {
     let mut args = std::env::args_os().skip(1);
     match (args.next(), args.next()) {
@@ -91,7 +88,7 @@ fn gui_requested() -> bool {
     }
 }
 
-#[cfg(all(windows, feature = "gui"))]
+#[cfg(windows)]
 fn attach_console_for_cli() -> Result<()> {
     use windows_sys::Win32::{
         Foundation::{ERROR_ACCESS_DENIED, GetLastError},
@@ -113,11 +110,10 @@ fn attach_console_for_cli() -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    #[cfg(feature = "gui")]
     if gui_requested() {
-        return open_gui();
+        return gui::open();
     }
-    #[cfg(all(windows, feature = "gui"))]
+    #[cfg(windows)]
     attach_console_for_cli()?;
     let cli = Cli::parse();
     platform::initialize()?;
@@ -127,9 +123,18 @@ fn main() -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli(command: Command) -> Result<()> {
     match command {
-        #[cfg(feature = "gui")]
         Command::Gui => unreachable!("GUI dispatched on the main thread"),
-        Command::Probe { snapshot } => probe(snapshot).await,
+        Command::Probe {
+            snapshot,
+            #[cfg(target_os = "linux")]
+            seconds,
+        } => {
+            #[cfg(target_os = "linux")]
+            let frame = platform::probe(seconds.map(Duration::from_secs)).await?;
+            #[cfg(windows)]
+            let frame = platform::probe().await?;
+            save_probe(frame, snapshot)
+        }
         Command::Run {
             roi,
             count,
@@ -139,6 +144,7 @@ async fn run_cli(command: Command) -> Result<()> {
             timeout_ms,
             countdown,
             output,
+            no_cleanup,
         } => {
             ensure!(
                 io::stdin().is_terminal(),
@@ -156,6 +162,7 @@ async fn run_cli(command: Command) -> Result<()> {
                 interval: Duration::from_millis(interval_ms),
                 timeout: Duration::from_millis(timeout_ms),
                 countdown,
+                auto_cleanup: !no_cleanup,
             };
             let report = session::run(
                 roi,
@@ -164,7 +171,7 @@ async fn run_cli(command: Command) -> Result<()> {
                 &interaction::Interaction::Terminal,
                 None,
             )
-            .await?;
+            .await;
             let summary = report.summary;
             if let Some(csv) = report.csv {
                 eprintln!(
@@ -189,8 +196,7 @@ async fn run_cli(command: Command) -> Result<()> {
     }
 }
 
-async fn probe(snapshot: Option<PathBuf>) -> Result<()> {
-    let frame = platform::probe().await?;
+fn save_probe(frame: std::sync::Arc<vision::Frame>, snapshot: Option<PathBuf>) -> Result<()> {
     println!("Capture frame: {}×{} pixels", frame.width, frame.height);
     if let Some(path) = snapshot {
         use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};

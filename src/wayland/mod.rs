@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ashpd::desktop::{
     PersistMode, Session,
     remote_desktop::{DeviceType, KeyState, RemoteDesktop},
-    screencast::{CursorMode, Screencast, SourceType},
+    screencast::{CursorMode, HasScreencastSession, Screencast, SourceType},
 };
 use std::time::{Duration, Instant};
 
@@ -144,6 +144,27 @@ async fn authorize(
         .context("select Portal keyboard")?
         .response()
         .context("Portal keyboard selection rejected")?;
+    select_display(screen, session).await?;
+    let granted = desktop
+        .start(session, None)
+        .await
+        .context("start Portal authorization")?
+        .response()
+        .context("Portal authorization was cancelled or denied")?;
+    ensure!(
+        granted.devices().contains(DeviceType::Keyboard),
+        "keyboard access was not granted"
+    );
+    let Some([stream]) = granted.streams() else {
+        bail!("select exactly one display to capture")
+    };
+    Ok(stream.pipe_wire_node_id())
+}
+
+async fn select_display(
+    screen: &Screencast<'_>,
+    session: &Session<'_, impl HasScreencastSession>,
+) -> Result<()> {
     let modes = screen
         .available_cursor_modes()
         .await
@@ -166,20 +187,7 @@ async fn authorize(
         .context("select a display")?
         .response()
         .context("Portal display selection rejected")?;
-    let granted = desktop
-        .start(session, None)
-        .await
-        .context("start Portal authorization")?
-        .response()
-        .context("Portal authorization was cancelled or denied")?;
-    ensure!(
-        granted.devices().contains(DeviceType::Keyboard),
-        "keyboard access was not granted"
-    );
-    let Some([stream]) = granted.streams() else {
-        bail!("select exactly one display to capture")
-    };
-    Ok(stream.pipe_wire_node_id())
+    Ok(())
 }
 
 impl Key {
@@ -258,7 +266,7 @@ impl Keyboard for Input<'_> {
 
 pub const PLATFORM: &str = "wayland";
 pub const CAPTURE_BACKEND: &str = "pipewire";
-pub const TIME_BASIS: &str = "monotonic/pipeline-dequeue";
+pub const TIME_BASIS: &str = "monotonic/pipewire-frame-ready";
 
 pub fn initialize() -> Result<()> {
     Ok(())
@@ -313,6 +321,7 @@ pub async fn measure(
             stopped = cancelled(&mut cancel) => stopped,
             result = run => result,
         };
+        interaction.finish_capture(&capture);
         let release = input.release().await;
         result.and(release)
     }
@@ -321,14 +330,36 @@ pub async fn measure(
     result
 }
 
-pub async fn probe() -> Result<Arc<Frame>> {
-    let portal = Portal::connect(&mut None).await?;
+pub async fn probe(duration: Option<Duration>) -> Result<Arc<Frame>> {
+    let screen = Screencast::new()
+        .await
+        .context("ScreenCast portal unavailable")?;
+    let session = screen
+        .create_session()
+        .await
+        .context("create ScreenCast session")?;
     let result = async {
-        let mut capture = portal.capture(None).await?;
+        select_display(&screen, &session).await?;
+        let granted = screen
+            .start(&session, None)
+            .await?
+            .response()
+            .context("Portal authorization was cancelled or denied")?;
+        let [stream] = granted.streams() else {
+            bail!("select exactly one display to capture");
+        };
+        let fd = screen
+            .open_pipe_wire_remote(&session)
+            .await
+            .context("open authorized PipeWire remote")?;
+        let mut capture = capture::start(fd, stream.pipe_wire_node_id(), None)?;
         let (_, frame) = capture.frame(None, Duration::from_secs(5)).await?;
+        if let Some(duration) = duration {
+            capture::trace(&mut capture, duration).await?;
+        }
         Ok(frame)
     }
     .await;
-    portal.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
     result
 }

@@ -1,8 +1,8 @@
 use crate::capture::CaptureRates;
+use crate::{capture::Capture, diagnostics::Screenshots, gui::MeasurementEvent, vision::Frame};
 use anyhow::{Result, ensure};
-#[cfg(feature = "gui")]
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::{
@@ -24,15 +24,44 @@ pub enum Progress {
 
 pub enum Interaction {
     Terminal,
-    #[cfg(feature = "gui")]
     Graphical {
-        progress: std::sync::mpsc::Sender<Progress>,
+        events: std::sync::mpsc::Sender<MeasurementEvent>,
         focused: Arc<AtomicBool>,
         wake: cpui::Waker,
+        screenshots: Mutex<Screenshots>,
     },
 }
 
 impl Interaction {
+    pub fn remember_baseline(&self, frame: &Arc<Frame>) {
+        if let Self::Graphical { screenshots, .. } = self {
+            screenshots.lock().unwrap().baseline = Some(frame.clone());
+        }
+    }
+
+    pub fn remember_calibrated_frame(&self, frame: &Arc<Frame>) {
+        if let Self::Graphical { screenshots, .. } = self {
+            screenshots.lock().unwrap().calibrated = Some(frame.clone());
+        }
+    }
+
+    pub fn finish_capture(&self, capture: &Capture) {
+        if let Self::Graphical { screenshots, .. } = self {
+            let mut screenshots = screenshots.lock().unwrap();
+            (screenshots.last_roi, screenshots.last_frames) = capture.recent_frames();
+            screenshots.rates = capture.rates();
+        }
+    }
+
+    pub fn take_screenshots(&self) -> Option<Screenshots> {
+        match self {
+            Self::Graphical { screenshots, .. } => {
+                Some(std::mem::take(&mut *screenshots.lock().unwrap()))
+            }
+            Self::Terminal => None,
+        }
+    }
+
     pub async fn confirm(&self, countdown: u64) -> Result<()> {
         if matches!(self, Self::Terminal) {
             ensure!(
@@ -40,7 +69,7 @@ impl Interaction {
                 "measurement requires an interactive terminal"
             );
             eprintln!(
-                "Use a disposable test document with the caret at the end of the test line. Keep the editor focused while Typometer types and removes periods.\nPress Enter here, then switch to the editor before the countdown ends."
+                "Use a disposable test document. Keep the editor focused and leave the caret at the end of the test line throughout the run.\nPress Enter here, then switch to the editor before the countdown ends."
             );
             let (answer, confirmation) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
@@ -59,7 +88,6 @@ impl Interaction {
     }
 
     pub fn ensure_editor_focus(&self) -> Result<()> {
-        #[cfg(feature = "gui")]
         if let Self::Graphical { focused, .. } = self {
             ensure!(
                 !focused.load(Ordering::Acquire),
@@ -81,13 +109,8 @@ impl Interaction {
                 }
                 _ => {}
             },
-            #[cfg(feature = "gui")]
-            Self::Graphical {
-                progress: sender,
-                wake,
-                ..
-            } => {
-                let _ = sender.send(progress);
+            Self::Graphical { events, wake, .. } => {
+                let _ = events.send(MeasurementEvent::Progress(progress));
                 wake.wake();
             }
         }

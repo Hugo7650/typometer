@@ -1,6 +1,6 @@
-// Replays upstream screenshot fixtures supplied by a local checkout.
+// Replays the editor screenshot fixtures from tests/fixtures/upstream.
 use super::*;
-use std::{env, fs, path::Path};
+use std::{fs, path::Path};
 
 fn open_frame(path: &Path) -> Result<Frame> {
     let image = image::open(path)?.into_rgb8();
@@ -21,6 +21,7 @@ fn open_frame(path: &Path) -> Result<Frame> {
         read_ns: 0,
         dropped: 0,
         screen_refresh_hz: None,
+        source_timing: None,
     })
 }
 
@@ -47,7 +48,10 @@ fn check_fixture(folder: &Path) -> Result<()> {
     ensure!(pattern.capacity >= 70, "expected at least 70 cells");
     let reference_crop = reference.crop(pattern.roi)?;
     for index in 0..70 {
-        let has_period = matches!(pattern.cell(&reference_crop, index), Cell::Dot(_));
+        let has_period = matches!(
+            pattern.detect_dot(&reference_crop, index),
+            DotMatch::Present(_)
+        );
         ensure!(
             has_period == (index < REFERENCE_DOTS),
             "reference cell {} did not match",
@@ -68,15 +72,14 @@ fn check_fixture(folder: &Path) -> Result<()> {
         }
         prefixes.push(frame);
     }
-    let checkpoints: Vec<_> = prefixes.iter().map(Some).collect();
-    ensure!(
-        pattern.confirms_progress(&checkpoints)?,
-        "reconstructed prefixes did not confirm the input"
-    );
+    let checkpoints: Vec<_> = prefixes.iter().collect();
+    pattern = Calibration::detect(&before, &reference, 70, &checkpoints)
+        .context("calibrate with the reconstructed prefixes")?;
 
     let typed = typed.crop(pattern.roi)?;
+    pattern.reset_positions();
     for index in 0..70 {
-        let Cell::Dot(x) = pattern.cell(&typed, index) else {
+        let DotMatch::Present(x) = pattern.detect_dot(&typed, index) else {
             anyhow::bail!("long sequence did not match cell {}", index + 1);
         };
         pattern.record_dot(x);
@@ -85,10 +88,8 @@ fn check_fixture(folder: &Path) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires TYPOMETER_UPSTREAM pointing to a Typometer checkout"]
 fn upstream_editor_screenshots() -> Result<()> {
-    let checkout = env::var_os("TYPOMETER_UPSTREAM").context("set TYPOMETER_UPSTREAM")?;
-    let metrics = Path::new(&checkout).join("src/test/resources/metrics");
+    let metrics = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/upstream/metrics");
     let mut fixtures = Vec::new();
     fixture_directories(&metrics, &mut fixtures)?;
     fixtures.sort();
