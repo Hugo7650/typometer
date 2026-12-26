@@ -897,9 +897,6 @@ impl App for Dashboard {
                                 self.path = None;
                             }
                         });
-                        ui.text("Use a disposable document. Keep the caret at the end of the test line throughout the run.")
-                            .muted()
-                            .text_sm();
                     });
 
                     if let Some(error) = &self.error {
@@ -907,7 +904,6 @@ impl App for Dashboard {
                             let danger = ui.theme().danger;
                             ui.text(error).w_fill().selectable().text_sm().text_color(danger);
                             if self.diagnostics.is_some() {
-                                ui.text("The ZIP can contain captured screen content.").w_fill().muted().text_sm();
                                 let exporting = self.diagnostic_export.is_some();
                                 let label = if exporting { "Saving diagnostics…" } else { "Save diagnostics…" };
                                 return ui.button(label).outline()
@@ -917,7 +913,26 @@ impl App for Dashboard {
                             false
                         });
                         if save {
-                            self.choose_diagnostic_path(ui);
+                            ui.open_dialog("diagnostic-privacy");
+                        }
+                        if let Some((bundle, _)) = &self.diagnostics {
+                            let screenshots = &bundle.screenshots;
+                            let warning = if screenshots.baseline.is_some()
+                                || screenshots.calibrated.is_some()
+                                || !screenshots.last_frames.is_empty()
+                            {
+                                "Screenshots in this ZIP may show private content from the selected display. The ZIP also includes the app name, system details and error messages. Review it before sharing."
+                            } else {
+                                "This ZIP includes the app name, system details and error messages that may reveal private information. Review it before sharing."
+                            };
+                            if ui
+                                .alert_dialog("diagnostic-privacy", "Save diagnostic ZIP?")
+                                .description(warning)
+                                .confirm("Choose location…")
+                                .confirmed()
+                            {
+                                self.choose_diagnostic_path(ui);
+                            }
                         }
                     }
                     if let Some(status) = &self.diagnostic_status {

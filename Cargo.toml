@@ -34,6 +34,12 @@ x11rb = { version = "0.13", features = ["dl-libxcb", "randr", "xkb", "xtest"] }
 xkbcommon-dl = { version = "0.4", features = ["x11"] }
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

@@ -37,7 +37,7 @@ use vision::Roi;
 #[command(version, about)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -72,23 +72,16 @@ enum Command {
         #[arg(long)]
         snapshot: Option<PathBuf>,
         /// Observe capture timing for this many seconds after the first frame.
-        #[cfg(target_os = "linux")]
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
         seconds: Option<u64>,
+        /// Compare capture methods on Windows or Wayland (default: 3 seconds per method).
+        #[arg(long)]
+        compare: bool,
     },
 }
 
 fn ns(duration: Duration) -> u64 {
     duration.as_nanos().try_into().unwrap_or(u64::MAX)
-}
-
-fn gui_requested() -> bool {
-    let mut args = std::env::args_os().skip(1);
-    match (args.next(), args.next()) {
-        (None, _) => true,
-        (Some(command), None) => command == "gui",
-        _ => false,
-    }
 }
 
 #[cfg(windows)]
@@ -112,30 +105,35 @@ fn attach_console_for_cli() -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    if gui_requested() {
-        return gui::open();
-    }
-    #[cfg(windows)]
-    attach_console_for_cli()?;
-    let cli = Cli::parse();
+fn cli_runtime() -> Result<tokio::runtime::Runtime> {
     platform::initialize()?;
-    run_cli(cli.command)
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn run_cli(command: Command) -> Result<()> {
-    match command {
-        Command::Gui => unreachable!("GUI dispatched on the main thread"),
+fn main() -> Result<()> {
+    let parsed = Cli::try_parse();
+    #[cfg(windows)]
+    if !matches!(
+        &parsed,
+        Ok(Cli {
+            command: None | Some(Command::Gui)
+        })
+    ) {
+        attach_console_for_cli()?;
+    }
+    let cli = parsed.unwrap_or_else(|error| error.exit());
+
+    match cli.command.unwrap_or(Command::Gui) {
+        Command::Gui => gui::open(),
         Command::Probe {
             snapshot,
-            #[cfg(target_os = "linux")]
             seconds,
+            compare,
         } => {
-            #[cfg(target_os = "linux")]
-            let frame = platform::probe(seconds.map(Duration::from_secs)).await?;
-            #[cfg(windows)]
-            let frame = platform::probe().await?;
+            let frame = cli_runtime()?
+                .block_on(platform::probe(seconds.map(Duration::from_secs), compare))?;
             save_probe(frame, snapshot)
         }
         Command::Run {
@@ -167,14 +165,13 @@ async fn run_cli(command: Command) -> Result<()> {
                 countdown,
                 auto_cleanup: !no_cleanup,
             };
-            let report = session::run(
+            let report = cli_runtime()?.block_on(session::run(
                 roi,
                 &settings,
                 Some(&output),
                 &interaction::Interaction::Terminal,
                 None,
-            )
-            .await;
+            ));
             let summary = report.summary;
             if let Some(csv) = report.csv {
                 eprintln!(
@@ -217,4 +214,15 @@ fn save_probe(frame: std::sync::Arc<vision::Frame>, snapshot: Option<PathBuf>) -
         println!("Saved {}", path.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_accepts_a_trailing_option_terminator() {
+        let cli = Cli::try_parse_from(["typometer", "gui", "--"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Gui)));
+    }
 }

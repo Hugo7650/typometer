@@ -3,6 +3,7 @@ use crate::{
     session::cancelled,
 };
 mod capture;
+mod duplication;
 mod input;
 
 use crate::{
@@ -72,6 +73,7 @@ pub fn desktop() -> Option<String> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Monitor {
+    handle: usize,
     x: i32,
     y: i32,
     width: usize,
@@ -116,6 +118,7 @@ impl Monitor {
             && mode.dmDisplayFrequency > 1)
             .then_some(mode.dmDisplayFrequency);
         Ok(Self {
+            handle: monitor as usize,
             x: rect.left,
             y: rect.top,
             width,
@@ -171,7 +174,7 @@ pub async fn measure(
     roi: Option<Roi>,
     settings: &benchmark::Settings,
     samples: &mut Vec<Sample>,
-    backend: &mut Option<&'static str>,
+    backends: &mut crate::session::Backends,
     measured_roi: &mut Option<Roi>,
     interaction: &Interaction,
     mut cancel: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -186,10 +189,13 @@ pub async fn measure(
         }
         let mut keyboard = input::Input::new(console)?;
         let monitor = keyboard.monitor();
-        let capture = active_capture.insert(capture::start(monitor, roi)?);
-        *backend = Some("send-input");
+        let (capture, _, capture_backend, time_basis) = open_capture(monitor, roi).await?;
+        backends.capture = capture_backend;
+        backends.time_basis = time_basis;
+        let capture = active_capture.insert(capture);
+        backends.input = Some("send-input");
         eprintln!(
-            "Capturing the editor display ({}×{} at {},{}).",
+            "Capturing the editor display ({}×{} at {},{}) via {capture_backend}.",
             monitor.width, monitor.height, monitor.x, monitor.y
         );
         benchmark::run(
@@ -267,14 +273,68 @@ unsafe fn foreground_window_title(window: HWND) -> Option<String> {
     (length > 0).then(|| String::from_utf16_lossy(&title[..length as usize]))
 }
 
-pub async fn probe() -> Result<Arc<Frame>> {
-    let monitor = Monitor::pointer()?;
-    let mut capture = capture::start(monitor, None)?;
+async fn open_capture(
+    monitor: Monitor,
+    roi: Option<Roi>,
+) -> Result<(
+    crate::capture::Capture,
+    Arc<Frame>,
+    &'static str,
+    &'static str,
+)> {
+    if std::env::var_os("TYPOMETER_WINDOWS_GDI").is_none_or(|value| value != "1") {
+        match open_duplication(monitor, roi).await {
+            Ok((capture, frame)) => {
+                return Ok((
+                    capture,
+                    frame,
+                    duplication::BACKEND,
+                    duplication::TIME_BASIS,
+                ));
+            }
+            Err(error) => eprintln!("DXGI Desktop Duplication unavailable ({error:#}); using GDI"),
+        }
+    }
+    let mut capture = capture::start(monitor, roi)?;
     let (_, frame) = capture.frame(None, Duration::from_secs(5)).await?;
+    Ok((capture, frame, CAPTURE_BACKEND, TIME_BASIS))
+}
+
+async fn open_duplication(
+    monitor: Monitor,
+    roi: Option<Roi>,
+) -> Result<(crate::capture::Capture, Arc<Frame>)> {
+    let mut capture = duplication::start(monitor, roi)?;
+    let (_, frame) = capture.frame(None, Duration::from_secs(2)).await?;
+    Ok((capture, frame))
+}
+
+pub async fn probe(duration: Option<Duration>, compare: bool) -> Result<Arc<Frame>> {
+    let monitor = Monitor::pointer()?;
     println!(
         "Display origin: {},{} (monitor under the pointer)",
         monitor.x, monitor.y
     );
+    if compare {
+        let duration = duration.unwrap_or(Duration::from_secs(3));
+        let mut gdi = capture::start(monitor, None)?;
+        let (_, frame) = gdi.frame(None, Duration::from_secs(5)).await?;
+        drop(gdi);
+        capture::compare(monitor, duration)?;
+        println!("DXGI Desktop Duplication. Keep the display visibly changing.");
+        match open_duplication(monitor, None).await {
+            Ok((mut capture, _)) => {
+                crate::capture::trace(&mut capture, duration, false).await?;
+            }
+            Err(error) => println!("DXGI comparison unavailable: {error:#}"),
+        }
+        return Ok(frame);
+    }
+    let (mut capture, frame, backend, _) = open_capture(monitor, None).await?;
+    println!("Capture backend: {backend}");
+    if let Some(duration) = duration {
+        crate::capture::trace(&mut capture, duration, false).await?;
+    }
     Ok(frame)
 }
 
@@ -285,6 +345,7 @@ mod tests {
     #[test]
     fn offsets_roi_from_a_negative_monitor_origin() -> Result<()> {
         let monitor = Monitor {
+            handle: 0,
             x: -1920,
             y: -200,
             width: 1920,

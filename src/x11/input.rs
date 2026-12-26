@@ -20,6 +20,7 @@ use x11rb::{
         xproto::{self, ConnectionExt as _},
         xtest::{self, ConnectionExt as _},
     },
+    x11_utils::Serialize,
     xcb_ffi::XCBConnection,
 };
 use xkbcommon_dl::{
@@ -155,6 +156,13 @@ impl Keyboard for Input {
         );
         while let Some(event) = connection.poll_for_event()? {
             match event {
+                // The first XTEST key can trigger a new-keyboard notification
+                // even when the core device and all key mappings are identical.
+                Event::XkbNewKeyboardNotify(event)
+                    if event.old_device_id == event.device_id
+                        && u16::from(event.device_id) == self.layout.map_request.device_spec
+                        && map_snapshot(connection, self.layout.map_request)?
+                            == self.layout.initial_map => {}
                 Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
                     anyhow::bail!("the X11 keyboard mapping changed; stopped sending keys")
                 }
@@ -200,7 +208,15 @@ struct Layout {
     xkb: &'static XkbCommon,
     x11: &'static XkbCommonX11,
     keymap: NonNull<xkb_keymap>,
-    device: i32,
+    map_request: xkb::GetMapRequest,
+    initial_map: Vec<u8>,
+}
+
+fn map_snapshot(connection: &XCBConnection, request: xkb::GetMapRequest) -> Result<Vec<u8>> {
+    let mut reply = connection.send_trait_request_with_reply(request)?.reply()?;
+    // Only the request sequence should differ for equivalent maps.
+    reply.sequence = 0;
+    Ok(reply.serialize())
 }
 
 impl Layout {
@@ -233,9 +249,14 @@ impl Layout {
             | xkb::MapPart::KEY_ACTIONS
             | xkb::MapPart::VIRTUAL_MODS
             | xkb::MapPart::VIRTUAL_MOD_MAP;
+        let map_request = xkb::GetMapRequest {
+            device_spec: u16::try_from(device)?,
+            full: parts | xkb::MapPart::EXPLICIT_COMPONENTS | xkb::MapPart::KEY_BEHAVIORS,
+            ..Default::default()
+        };
         connection
             .xkb_select_events(
-                u16::try_from(device)?,
+                map_request.device_spec,
                 xkb::EventType::default(),
                 xkb::EventType::MAP_NOTIFY | xkb::EventType::NEW_KEYBOARD_NOTIFY,
                 parts,
@@ -244,6 +265,7 @@ impl Layout {
             )?
             .check()
             .context("watch for X11 keyboard mapping changes")?;
+        let initial_map = map_snapshot(connection, map_request)?;
         // SAFETY: the connection is live, and a successful keymap keeps its own context reference.
         let keymap = unsafe {
             let context = NonNull::new((xkb.xkb_context_new)(XKB_CONTEXT_NO_FLAGS))
@@ -261,7 +283,8 @@ impl Layout {
             xkb,
             x11,
             keymap,
-            device,
+            map_request,
+            initial_map,
         })
     }
 
@@ -271,7 +294,7 @@ impl Layout {
             (self.x11.xkb_x11_state_new_from_device)(
                 self.keymap.as_ptr(),
                 connection.get_raw_xcb_connection(),
-                self.device,
+                i32::from(self.map_request.device_spec),
             )
         };
         let state = State {

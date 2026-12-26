@@ -15,6 +15,13 @@ pub struct Report {
     pub diagnostics: Option<Box<crate::diagnostics::Bundle>>,
 }
 
+pub(crate) struct Backends {
+    pub input: Option<&'static str>,
+    pub capture: &'static str,
+    pub memory_type: Option<&'static str>,
+    pub time_basis: &'static str,
+}
+
 pub async fn run(
     roi: Option<Roi>,
     settings: &Settings,
@@ -23,7 +30,13 @@ pub async fn run(
     cancel: Option<oneshot::Receiver<()>>,
 ) -> Report {
     let mut samples = Vec::new();
-    let mut backend = None;
+    let (platform_name, capture, time_basis) = platform::capture_metadata();
+    let mut backends = Backends {
+        input: None,
+        capture,
+        memory_type: None,
+        time_basis,
+    };
     let mut measured_roi = None;
     let (output, outcome) = match path.map(Output::create).transpose() {
         Ok(output) => {
@@ -31,7 +44,7 @@ pub async fn run(
                 roi,
                 settings,
                 &mut samples,
-                &mut backend,
+                &mut backends,
                 &mut measured_roi,
                 interaction,
                 cancel,
@@ -42,19 +55,21 @@ pub async fn run(
         Err(error) => (None, Err(error)),
     };
     let summary = Summary::compute(&samples);
-    let (platform_name, capture_backend, time_basis) = platform::capture_metadata();
     let mut metadata = Metadata {
-        schema_version: 3,
+        schema_version: 4,
+        typometer_version: env!("CARGO_PKG_VERSION"),
         platform: platform_name,
         desktop: platform::desktop(),
-        capture_backend,
-        input_backend: backend,
-        time_basis,
+        capture_backend: backends.capture,
+        memory_type: backends.memory_type,
+        input_backend: backends.input,
+        time_basis: backends.time_basis,
         requested_samples: settings.count,
         requested_warmup: settings.warmup,
         interval_ms: settings.interval.as_millis() as u64,
         timeout_ms: settings.timeout.as_millis() as u64,
         batch_size: settings.batch_size,
+        auto_cleanup: settings.auto_cleanup,
         roi: measured_roi,
         requested_roi: roi,
         error: outcome.as_ref().err().map(|error| format!("{error:#}")),
@@ -85,7 +100,6 @@ pub async fn run(
                     metadata,
                     samples,
                     screenshots,
-                    auto_cleanup: settings.auto_cleanup,
                     countdown: settings.countdown,
                 })
             })

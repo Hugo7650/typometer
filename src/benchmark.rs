@@ -39,7 +39,7 @@ pub async fn run(
     publish_capture_rates(capture, interaction);
     let mut checkpoints = Vec::with_capacity(REFERENCE_DOTS - 1);
     for _ in 1..REFERENCE_DOTS {
-        interaction.ensure_editor_focus()?;
+        before_key(interaction).await?;
         let sent = input
             .press(Key::Period)
             .await
@@ -64,7 +64,7 @@ pub async fn run(
         }
     }
     publish_capture_rates(capture, interaction);
-    interaction.ensure_editor_focus()?;
+    before_key(interaction).await?;
     let last_key = input
         .press(Key::Period)
         .await
@@ -141,6 +141,8 @@ pub async fn run(
 
     let mut sampled = 0;
     let mut batch = 0;
+    let mut previous_send = None;
+    let mut next_sample = tokio::time::Instant::now();
     while sampled < total {
         batch += 1;
         let size = (calibration.capacity - start_index).min(total - sampled);
@@ -151,12 +153,15 @@ pub async fn run(
         };
 
         interaction.publish(Progress::Measuring);
-        let mut previous_send = None;
         for index in start_index..start_index + size {
+            // Cleanup can consume part or all of the pause between batches.
+            if next_sample > tokio::time::Instant::now() {
+                tokio::time::sleep_until(next_sample).await;
+            }
             let (current, frame) =
                 wait_for_line(capture, &calibration, index, settings.timeout).await?;
             publish_capture_rates(capture, interaction);
-            interaction.ensure_editor_focus()?;
+            before_key(interaction).await?;
             let warmup = sampled < settings.warmup;
             samples.push(Sample {
                 sample_index: sampled + 1,
@@ -253,9 +258,7 @@ pub async fn run(
                 break;
             }
             sampled += 1;
-            if index + 1 < start_index + size {
-                tokio::time::sleep(settings.interval).await;
-            }
+            next_sample = tokio::time::Instant::now() + settings.interval;
         }
         if settings.auto_cleanup {
             interaction.publish(Progress::Cleaning);
@@ -281,6 +284,13 @@ pub async fn run(
     Ok(())
 }
 
+async fn before_key(interaction: &Interaction) -> Result<()> {
+    // Synchronous keyboard backends can complete an entire batch in one poll.
+    // Let the platform's biased select poll cancellation before each press.
+    tokio::task::yield_now().await;
+    interaction.ensure_editor_focus()
+}
+
 async fn clear_periods(
     capture: &mut Capture,
     input: &mut impl Keyboard,
@@ -299,7 +309,7 @@ async fn clear_periods(
 
     let mut keys_left = count;
     let sent = loop {
-        interaction.ensure_editor_focus()?;
+        before_key(interaction).await?;
         let sent = input
             .press(Key::Backspace)
             .await
@@ -386,7 +396,9 @@ async fn wait_for_fresh_frame(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut current = capture.frame(None, timeout).await?;
     loop {
-        if current.1.at.elapsed() <= timeout && matches(&current.1) {
+        // A change-driven backend may omit frames while the test line stays idle.
+        if (capture.is_change_driven() || current.1.at.elapsed() <= timeout) && matches(&current.1)
+        {
             return Ok(current);
         }
         let left = remaining(deadline);
@@ -456,6 +468,33 @@ mod tests {
             }
         }
         frame
+    }
+
+    #[tokio::test]
+    async fn change_driven_capture_accepts_idle_baseline_but_requires_a_post_key_frame()
+    -> Result<()> {
+        let mut capture = Capture::start("test-change-driven", None, |source| {
+            let mut frame = line(0);
+            frame.at -= Duration::from_secs(1);
+            source.publish(None, frame);
+            while !source.is_closed() {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            Ok(())
+        })?
+        .with_change_driven();
+        let timeout = Duration::from_millis(100);
+        let (mut sequence, baseline) =
+            wait_for_fresh_frame(&mut capture, timeout, |_| true).await?;
+        let sent = Instant::now();
+        assert!(sent - baseline.at > timeout);
+        let deadline = tokio::time::Instant::from_std(sent) + timeout;
+        assert!(
+            post_key_frame(&mut capture, &mut sequence, sent, deadline)
+                .await?
+                .is_none()
+        );
+        Ok(())
     }
 
     enum Response {
@@ -533,6 +572,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_stops_a_synchronous_backspace_loop() -> Result<()> {
+        struct CancelOnFirst {
+            cancel: Option<tokio::sync::oneshot::Sender<()>>,
+            presses: usize,
+        }
+
+        impl Keyboard for CancelOnFirst {
+            async fn press(&mut self, key: Key) -> Result<Instant> {
+                assert!(matches!(key, Key::Backspace));
+                self.presses += 1;
+                if let Some(cancel) = self.cancel.take() {
+                    cancel.send(()).unwrap();
+                }
+                Ok(Instant::now())
+            }
+        }
+
+        let pattern = Calibration::detect(&line(0), &line(5), 11, &[])?;
+        let mut capture = Capture::start("cancel-cleanup", None, |source| {
+            source.publish(None, line(11));
+            Ok(())
+        })?;
+        let timeout = Duration::from_secs(1);
+        capture.frame(None, timeout).await?;
+        capture.narrow(pattern.roi)?;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut cancel = Some(receiver);
+        let mut input = CancelOnFirst {
+            cancel: Some(sender),
+            presses: 0,
+        };
+        let result = tokio::select! {
+            biased;
+            stopped = crate::session::cancelled(&mut cancel) => stopped,
+            result = clear_periods(
+                &mut capture, &mut input, &pattern, 11, timeout, &Interaction::Terminal,
+            ) => result,
+        };
+        assert_eq!(input.presses, 1);
+        assert_eq!(result.unwrap_err().to_string(), "measurement cancelled");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cleanup_accepts_one_frame_for_the_entire_batch_and_stops_after_partial_removal() {
         let periods = 11;
         let pattern = Calibration::detect(&line(0), &line(5), periods, &[]).unwrap();
@@ -579,6 +662,16 @@ mod tests {
         auto_cleanup: bool,
         response: Response,
     ) -> (Result<()>, Editor, Vec<Sample>) {
+        run_with_interval(count, auto_cleanup, response, 2, Duration::ZERO).await
+    }
+
+    async fn run_with_interval(
+        count: usize,
+        auto_cleanup: bool,
+        response: Response,
+        batch_size: usize,
+        interval: Duration,
+    ) -> (Result<()>, Editor, Vec<Sample>) {
         let (send_source, source) = std::sync::mpsc::channel();
         let mut baseline = line(0);
         if matches!(response, Response::BlockCaret) {
@@ -600,8 +693,8 @@ mod tests {
         let settings = Settings {
             count,
             warmup: 1,
-            batch_size: 2,
-            interval: Duration::ZERO,
+            batch_size,
+            interval,
             timeout: Duration::from_millis(100),
             countdown: 1,
             auto_cleanup,
@@ -618,6 +711,21 @@ mod tests {
         )
         .await;
         (result, editor, samples)
+    }
+
+    #[tokio::test]
+    async fn pauses_and_records_send_intervals_across_single_sample_batches() -> Result<()> {
+        let pause = Duration::from_millis(20);
+        let (result, _, samples) = run_with_interval(2, true, Response::Normal, 1, pause).await;
+        result?;
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0].interval_ns, None);
+        for pair in samples.windows(2) {
+            let sent = pair[1].send_ns.unwrap();
+            assert!(sent - pair[0].seen_ns.unwrap() >= ns(pause));
+            assert_eq!(pair[1].interval_ns, Some(sent - pair[0].send_ns.unwrap()));
+        }
+        Ok(())
     }
 
     #[tokio::test]

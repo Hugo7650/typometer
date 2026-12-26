@@ -205,7 +205,7 @@ pub async fn measure(
     roi: Option<Roi>,
     settings: &benchmark::Settings,
     samples: &mut Vec<Sample>,
-    backend: &mut Option<&'static str>,
+    backends: &mut crate::session::Backends,
     measured_roi: &mut Option<Roi>,
     interaction: &Interaction,
     mut cancel: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -221,7 +221,7 @@ pub async fn measure(
         }
         let monitor = keyboard.monitor();
         let capture = active_capture.insert(capture::start(monitor, roi)?);
-        *backend = Some("x11-xtest");
+        backends.input = Some("x11-xtest");
         eprintln!(
             "Capturing the X11 editor display ({}×{} at {},{}).",
             monitor.region.width, monitor.region.height, monitor.region.x, monitor.region.y

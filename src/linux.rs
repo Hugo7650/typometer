@@ -48,7 +48,7 @@ pub async fn measure(
     roi: Option<Roi>,
     settings: &Settings,
     samples: &mut Vec<Sample>,
-    backend: &mut Option<&'static str>,
+    backends: &mut crate::session::Backends,
     measured_roi: &mut Option<Roi>,
     interaction: &Interaction,
     cancel: Option<oneshot::Receiver<()>>,
@@ -58,7 +58,7 @@ pub async fn measure(
             roi,
             settings,
             samples,
-            backend,
+            backends,
             measured_roi,
             interaction,
             cancel,
@@ -69,7 +69,7 @@ pub async fn measure(
             roi,
             settings,
             samples,
-            backend,
+            backends,
             measured_roi,
             interaction,
             cancel,
@@ -78,10 +78,14 @@ pub async fn measure(
     }
 }
 
-pub async fn probe(duration: Option<Duration>) -> Result<Arc<Frame>> {
+pub async fn probe(duration: Option<Duration>, compare: bool) -> Result<Arc<Frame>> {
     if use_x11() {
+        anyhow::ensure!(
+            !compare,
+            "probe --compare is supported on Windows and Wayland"
+        );
         x11::probe(duration).await
     } else {
-        wayland::probe(duration).await
+        wayland::probe(duration, compare).await
     }
 }

@@ -43,16 +43,20 @@ Supported systems are Windows 10 version 1703 and later, and Windows 11. Release
 cargo build --release --locked
 ```
 
-Typometer uses `SendInput` for keyboard input and GDI for screen capture. Run the tool and editor as a regular user in a separate PowerShell, Command Prompt, or Windows Terminal window. Switch to the editor during the countdown; Typometer stops sending keys if focus or the target display changes.
+Typometer uses `SendInput` for keyboard input and prefers DXGI Desktop Duplication for screen capture. DXGI waits for desktop updates and copies only the test area after calibration. Typometer falls back to GDI if DXGI cannot start, including on rotated displays. Set `TYPOMETER_WINDOWS_GDI=1` to use GDI. Run the tool and editor as a regular user in a separate PowerShell, Command Prompt, or Windows Terminal window. Switch to the editor during the countdown; Typometer stops sending keys if focus or the target display changes.
 
 ```powershell
 .\typometer.exe run
-.\typometer.exe probe --snapshot display.png
+.\typometer.exe probe --seconds 3 --snapshot display.png
 ```
 
-`run` captures the display containing the editor. `probe` captures the display under the mouse pointer. Windows timestamps each frame when the GDI copy completes.
+`run` captures the display containing the editor. `probe` captures the display under the mouse pointer. Windows timestamps each frame when the captured pixels are ready for CPU reads. The probe and measurement JSON identify the backend actually used.
 
-Windows targets a 0.5 ms capture interval after calibration narrows capture to the test line. The actual rate depends on the cost of the GDI read and how the operating system schedules the capture thread.
+With `--seconds` (1–60), the probe measures capture FPS, frame intervals, and read times from a one-pixel region. The optional snapshot still contains the initial full-monitor frame.
+
+Use `.\typometer.exe probe --compare --seconds 3` to compare `BitBlt` and `GetPixel` at the same screen pixel. Both methods use the same 0.5 ms target interval. The report compares FPS and frame and read timings, and shows `BitBlt` and `GdiFlush` call times separately. It then measures DXGI Desktop Duplication when available. Keep the display visibly changing throughout the comparison to exercise DXGI delivery.
+
+GDI targets a 0.5 ms capture interval after calibration narrows capture to the test line. The actual rate depends on the cost of the GDI read and how the operating system schedules the capture thread.
 
 ## CPUI desktop GUI
 
@@ -99,11 +103,19 @@ target/release/typometer run --roi 120,200,800,40 --count 100 --output editor.cs
 
 Results are saved as CSV and a matching JSON file. If either filename already exists, Typometer chooses the next available numbered name, such as `editor-1.csv` and `editor-1.json`. Three warmup samples are recorded separately by default. Statistics use valid measured samples, and the failure rate uses all attempted measured samples. Timeouts, revoked permissions, and capture errors preserve recorded samples. Timeout messages distinguish between receiving no new frame after a key and receiving frames that did not confirm the period; the latter reports how many frames were checked and unmatched.
 
+`--interval-ms` sets the minimum pause after detecting a period, including between batches. Cleanup counts toward that pause. In the CSV, `interval_ns` measures the time between successive sample key submissions, including warmup and batch transitions.
+
+Measurement JSON schema 4 records `typometer_version`, `auto_cleanup`, and the actual `time_basis`. On Wayland, `memory_type` identifies the first delivered buffer as `dmabuf-linear` or `shared-memory`. Other backends and runs that receive no PipeWire frame report `null`.
+
+Capture probes count all frames received during the observation window. Frame and source intervals require two consecutive frames within that window.
+
 ### X11 capture diagnostics
 
 `typometer probe --seconds 5` reports the polling rate and frame read time for a one-pixel region after the initial monitor snapshot. X11 aims for a 0.5 ms interval after narrowing capture to the test line or probe region. Before narrowing, the interval is 8 ms to limit the cost of large reads. X11 timestamps each frame when the GetImage reply is available. The polling rate and the monitor refresh rate are measured separately.
 
 ### Wayland capture diagnostics
+
+Run `target/release/typometer probe --compare --seconds 3` to compare linear DMA-BUF and shared memory sequentially on the same display, with a single screen authorization. Keep the display visibly changing throughout. Each run prints the negotiated rate, delivered FPS, read time, and source PTS intervals. If linear DMA-BUF is unavailable, the command reports the reason and still measures shared memory. This mode explicitly tries both methods regardless of `TYPOMETER_PIPEWIRE_SHM`.
 
 Use the capture-only probe to compare frame delivery while the selected display is visibly changing during both runs.
 

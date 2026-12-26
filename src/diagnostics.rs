@@ -27,7 +27,6 @@ pub struct Bundle {
     pub metadata: Metadata,
     pub samples: Vec<Sample>,
     pub screenshots: Screenshots,
-    pub auto_cleanup: bool,
     pub countdown: u64,
 }
 
@@ -138,7 +137,7 @@ impl Bundle {
             &mut archive,
             &Manifest {
                 diagnostic_schema_version: 1,
-                typometer_version: env!("CARGO_PKG_VERSION"),
+                typometer_version: self.metadata.typometer_version,
                 os: std::env::consts::OS,
                 architecture: std::env::consts::ARCH,
                 exported_at_unix_ms: SystemTime::now()
@@ -146,7 +145,7 @@ impl Bundle {
                     .unwrap_or_default()
                     .as_millis(),
                 program_name,
-                auto_cleanup: self.auto_cleanup,
+                auto_cleanup: self.metadata.auto_cleanup,
                 countdown_seconds: self.countdown,
                 screen_refresh_hz: self.screenshots.rates.screen_hz,
                 capture_rate_hz: self.screenshots.rates.capture_hz,
@@ -203,10 +202,12 @@ mod tests {
             }];
             let bundle = Bundle {
                 metadata: Metadata {
-                    schema_version: 3,
+                    schema_version: 4,
+                    typometer_version: env!("CARGO_PKG_VERSION"),
                     platform: "test",
                     desktop: None,
                     capture_backend: "test",
+                    memory_type: None,
                     input_backend: None,
                     time_basis: "test",
                     requested_samples: 10,
@@ -214,6 +215,7 @@ mod tests {
                     interval_ms: 20,
                     timeout_ms: 3000,
                     batch_size: 24,
+                    auto_cleanup: true,
                     roi: None,
                     requested_roi: None,
                     error: Some("calibration failed".into()),
@@ -225,7 +227,6 @@ mod tests {
                     baseline,
                     ..Screenshots::default()
                 },
-                auto_cleanup: true,
                 countdown: 3,
             };
             let path = directory

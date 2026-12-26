@@ -1,6 +1,8 @@
 use super::Monitor;
 use crate::{
-    capture::{Capture, FrameSource, MEASUREMENT_POLL_INTERVAL, luma},
+    capture::{
+        Capture, FrameSource, MEASUREMENT_POLL_INTERVAL, ProbeStats, Timing, luma, print_timing,
+    },
     ns,
     vision::{Frame, Roi},
 };
@@ -15,9 +17,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::WAIT_OBJECT_0,
     Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC,
-        HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CLR_INVALID, CreateCompatibleDC,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, GetPixel,
+        HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
     },
     System::Threading::{
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
@@ -120,6 +122,94 @@ fn wait_for_timer(timer: &OwnedHandle, remaining: Duration) -> bool {
         SetWaitableTimer(timer, &due, 0, None, ptr::null(), 0) != 0
             && WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0
     }
+}
+
+pub(super) fn compare(monitor: Monitor, duration: Duration) -> Result<()> {
+    let desktop = DesktopDc::open()?;
+    let memory = MemoryDc::open(&desktop)?;
+    let region = Roi {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let surface = Surface::new(&desktop, &memory, region)?;
+    let (x, y) = monitor.origin(region)?;
+    let timer = high_resolution_timer();
+    println!(
+        "Reading the same screen pixel for {:.1} s per method (0.5 ms target interval)",
+        duration.as_secs_f64()
+    );
+    let bitblt = time_pixel_reads(duration, timer.as_ref(), Some(&surface), &desktop, x, y)?;
+    let get_pixel = time_pixel_reads(duration, timer.as_ref(), None, &desktop, x, y)?;
+    ProbeStats::compare(("BitBlt (1×1)", &bitblt), ("GetPixel", &get_pixel));
+    Ok(())
+}
+
+fn time_pixel_reads(
+    duration: Duration,
+    timer: Option<&OwnedHandle>,
+    surface: Option<&Surface<'_>>,
+    desktop: &DesktopDc,
+    x: i32,
+    y: i32,
+) -> Result<ProbeStats> {
+    let mut intervals = Vec::new();
+    let mut reads = Vec::new();
+    let mut blits = Vec::new();
+    let mut flushes = Vec::new();
+    let mut previous = None;
+    let end = Instant::now() + duration;
+    loop {
+        let started = Instant::now();
+        if started >= end {
+            break;
+        }
+        let blitted = if let Some(surface) = surface {
+            surface.blit(desktop, x, y)?;
+            let blitted = Instant::now();
+            Surface::flush()?;
+            // SAFETY: the one-pixel DIB is live and GDI finished writing to it.
+            std::hint::black_box(unsafe { surface.bits.cast::<u32>().as_ptr().read_unaligned() });
+            Some(blitted)
+        } else {
+            // SAFETY: the screen DC is live and the point is inside the chosen monitor.
+            let pixel = unsafe { GetPixel(desktop.0, x, y) };
+            ensure!(pixel != CLR_INVALID, "GetPixel failed at {x},{y}");
+            std::hint::black_box(pixel);
+            None
+        };
+        let ready = Instant::now();
+        if ready > end {
+            break;
+        }
+        if let Some(blitted) = blitted {
+            blits.push((blitted - started).as_secs_f64() * 1000.0);
+            flushes.push((ready - blitted).as_secs_f64() * 1000.0);
+        }
+        reads.push((ready - started).as_secs_f64() * 1000.0);
+        if let Some(previous) = previous.replace(ready) {
+            intervals.push((ready - previous).as_secs_f64() * 1000.0);
+        }
+        let deadline = (started + MEASUREMENT_POLL_INTERVAL).min(end);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() && !timer.is_some_and(|timer| wait_for_timer(timer, remaining)) {
+            while Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        }
+    }
+    if surface.is_some() {
+        print_timing("BitBlt call", Timing::summary(&mut blits));
+        print_timing("GdiFlush call", Timing::summary(&mut flushes));
+    }
+    Ok(ProbeStats::new(
+        duration,
+        reads.len(),
+        &mut intervals,
+        &mut reads,
+        &mut [],
+    ))
 }
 
 struct DesktopDc(HDC);
@@ -227,6 +317,24 @@ impl<'a> Surface<'a> {
         y: i32,
         mut luma_pixels: Vec<u8>,
     ) -> Result<(Instant, Vec<u8>)> {
+        self.blit(desktop, x, y)?;
+        Self::flush()?;
+        let at = Instant::now();
+        let (width, height) = self.dimensions;
+        // SAFETY: 32-bit DIB rows are naturally aligned to four bytes, and
+        // GDI has finished writing all width×height pixels.
+        let pixels = unsafe { std::slice::from_raw_parts(self.bits.as_ptr(), width * height * 4) };
+        luma_pixels.extend(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[blue, green, red, _]| luma(red, green, blue)),
+        );
+        Ok((at, luma_pixels))
+    }
+
+    fn blit(&self, desktop: &DesktopDc, x: i32, y: i32) -> Result<()> {
         let (width, height) = self.dimensions;
         // SAFETY: the capture DC still has our packed DIB selected, and no
         // references to its pixels are live while GDI writes into it.
@@ -246,23 +354,16 @@ impl<'a> Surface<'a> {
         {
             return Err(io::Error::last_os_error()).context("read Windows screen pixels");
         }
+        Ok(())
+    }
+
+    fn flush() -> Result<()> {
         // SAFETY: flush GDI writes before creating a Rust slice of the DIB.
         ensure!(
             unsafe { GdiFlush() } != 0,
             "flush Windows screen capture failed"
         );
-        let at = Instant::now();
-        // SAFETY: 32-bit DIB rows are naturally aligned to four bytes, and
-        // GDI has finished writing all width×height pixels.
-        let pixels = unsafe { std::slice::from_raw_parts(self.bits.as_ptr(), width * height * 4) };
-        luma_pixels.extend(
-            pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&[blue, green, red, _]| luma(red, green, blue)),
-        );
-        Ok((at, luma_pixels))
+        Ok(())
     }
 }
 

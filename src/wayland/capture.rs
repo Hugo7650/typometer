@@ -1,5 +1,5 @@
 use crate::{
-    capture::{Capture, FrameSource, luma},
+    capture::{BufferInfo, Capture, FrameSource, luma},
     ns,
     vision::{Frame, Roi, SourceTiming},
 };
@@ -37,14 +37,38 @@ use std::{
 };
 
 pub fn start(fd: OwnedFd, node: u32, roi: Option<Roi>) -> Result<Capture> {
-    Capture::start("typometer-pipewire", roi, move |source| {
-        capture(fd, node, source)
-    })
+    let mode = if std::env::var_os("TYPOMETER_PIPEWIRE_SHM").is_some_and(|value| value == "1") {
+        Mode::SharedMemory
+    } else {
+        Mode::Automatic
+    };
+    start_with_mode(fd, node, roi, mode)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Automatic,
+    DmaBuf,
+    SharedMemory,
+}
+
+pub(super) fn start_with_mode(
+    fd: OwnedFd,
+    node: u32,
+    roi: Option<Roi>,
+    mode: Mode,
+) -> Result<Capture> {
+    // Compositors can stop delivering buffers while the desktop is idle.
+    Ok(Capture::start("typometer-pipewire", roi, move |source| {
+        capture(fd, node, source, mode)
+    })?
+    .with_change_driven())
 }
 
 #[derive(Default)]
 struct Reader {
     format: Option<VideoInfoRaw>,
+    dmabuf: Option<bool>,
     geometry: Option<Roi>,
     last_at: Option<Instant>,
     last_source_sequence: Option<u64>,
@@ -69,7 +93,7 @@ impl Reader {
     }
 }
 
-fn capture(fd: OwnedFd, node: u32, source: FrameSource) -> Result<()> {
+fn capture(fd: OwnedFd, node: u32, source: FrameSource, mode: Mode) -> Result<()> {
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main_loop, None)?;
@@ -77,14 +101,18 @@ fn capture(fd: OwnedFd, node: u32, source: FrameSource) -> Result<()> {
         .connect_fd_rc(fd, None)
         .context("connect to authorized PipeWire remote")?;
     let has_frame = Rc::new(Cell::new(false));
-    if std::env::var_os("TYPOMETER_PIPEWIRE_SHM").is_some_and(|value| value == "1") {
-        return capture_stream(&main_loop, &core, node, &source, false, has_frame);
-    }
-    let result = capture_stream(&main_loop, &core, node, &source, true, has_frame.clone());
+    let result = capture_stream(&main_loop, &core, node, &source, mode, has_frame.clone());
     match result {
-        Err(error) if !has_frame.get() && !source.is_closed() => {
+        Err(error) if mode == Mode::Automatic && !has_frame.get() && !source.is_closed() => {
             eprintln!("PipeWire DMA-BUF unavailable ({error:#}); using shared memory");
-            capture_stream(&main_loop, &core, node, &source, false, has_frame)
+            capture_stream(
+                &main_loop,
+                &core,
+                node,
+                &source,
+                Mode::SharedMemory,
+                has_frame,
+            )
         }
         result => result,
     }
@@ -95,9 +123,10 @@ fn capture_stream(
     core: &pw::core::CoreRc,
     node: u32,
     source: &FrameSource,
-    prefer_dmabuf: bool,
+    mode: Mode,
     has_frame: Rc<Cell<bool>>,
 ) -> Result<()> {
+    let prefer_dmabuf = mode != Mode::SharedMemory;
     let stream = pw::stream::StreamRc::new(
         core.clone(),
         "typometer-capture",
@@ -161,6 +190,10 @@ fn capture_stream(
                 ensure!(
                     !dmabuf || (prefer_dmabuf && format.modifier() == 0),
                     "expected a linear DMA-BUF modifier"
+                );
+                ensure!(
+                    mode != Mode::DmaBuf || dmabuf,
+                    "the compositor did not negotiate linear DMA-BUF"
                 );
                 if reader.format.is_none_or(|previous| {
                     previous.framerate() != format.framerate()
@@ -257,8 +290,10 @@ fn capture_stream(
                         });
                     stream.queue_raw_buffer(raw);
                     match result {
-                        Ok(Some(frame)) => {
-                            published.set(true);
+                        Ok(Some((frame, info))) => {
+                            if !published.replace(true) {
+                                frame_source.set_buffer_info(info);
+                            }
                             frame_source.publish(roi, frame);
                         }
                         Ok(None) => {}
@@ -333,7 +368,9 @@ fn capture_stream(
         });
         push_format_options(&mut formats, format)?;
     }
-    push_format_options(&mut formats, format)?;
+    if mode != Mode::DmaBuf {
+        push_format_options(&mut formats, format)?;
+    }
     let mut formats = formats
         .iter()
         .map(|bytes| pod(bytes))
@@ -554,7 +591,7 @@ unsafe fn read_frame(
     roi: Option<Roi>,
     (dequeued_at, dequeue_monotonic_ns): (Instant, i64),
     pixel_buffer: impl FnOnce(usize) -> Vec<u8>,
-) -> Result<Option<Frame>> {
+) -> Result<Option<(Frame, BufferInfo)>> {
     let Some(format) = reader.format else {
         return Ok(None);
     };
@@ -653,6 +690,10 @@ unsafe fn read_frame(
         "invalid PipeWire frame layout"
     );
     let is_dmabuf = data.type_ == spa::sys::SPA_DATA_DmaBuf;
+    ensure!(
+        *reader.dmabuf.get_or_insert(is_dmabuf) == is_dmabuf,
+        "PipeWire changed buffer type during capture"
+    );
     let mut dma = None;
     let raw = if is_dmabuf {
         ensure!(
@@ -686,10 +727,22 @@ unsafe fn read_frame(
         unsafe { std::slice::from_raw_parts(data.data.cast::<u8>().add(start), size) }
     };
     // In DMA-BUF mode the compositor can queue a frame before its write fence signals.
-    let at = if is_dmabuf {
-        Instant::now()
+    let (at, info) = if is_dmabuf {
+        (
+            Instant::now(),
+            BufferInfo {
+                memory_type: "dmabuf-linear",
+                time_basis: "monotonic/pipewire-cpu-ready",
+            },
+        )
     } else {
-        dequeued_at
+        (
+            dequeued_at,
+            BufferInfo {
+                memory_type: "shared-memory",
+                time_basis: "monotonic/pipewire-dequeue",
+            },
+        )
     };
     let bgr = matches!(format.format(), VideoFormat::BGRx | VideoFormat::BGRA);
     let x = crop.x + roi.x;
@@ -716,20 +769,23 @@ unsafe fn read_frame(
         .last_at
         .replace(at)
         .map(|last| ns(at.duration_since(last)));
-    Ok(Some(Frame {
-        width: roi.width,
-        height: roi.height,
-        pixels,
-        at,
-        gap_ns,
-        read_ns: ns(dequeued_at.elapsed()),
-        dropped: reader.dropped,
-        source_timing,
-        screen_refresh_hz: {
-            let rate = format.framerate();
-            (rate.num > 0 && rate.denom > 0).then_some(rate.num as f64 / rate.denom as f64)
+    Ok(Some((
+        Frame {
+            width: roi.width,
+            height: roi.height,
+            pixels,
+            at,
+            gap_ns,
+            read_ns: ns(dequeued_at.elapsed()),
+            dropped: reader.dropped,
+            source_timing,
+            screen_refresh_hz: {
+                let rate = format.framerate();
+                (rate.num > 0 && rate.denom > 0).then_some(rate.num as f64 / rate.denom as f64)
+            },
         },
-    }))
+        info,
+    )))
 }
 
 unsafe fn metadata<T>(buffer: &spa::sys::spa_buffer, kind: u32) -> Option<&T> {
@@ -827,7 +883,7 @@ mod tests {
         };
 
         // SAFETY: all buffer storage above lives until this test completes.
-        let frame = unsafe {
+        let (frame, info) = unsafe {
             read_frame(
                 &buffer,
                 &mut reader,
@@ -838,6 +894,8 @@ mod tests {
         }
         .unwrap()
         .unwrap();
+        assert_eq!(info.memory_type, "shared-memory");
+        assert_eq!(info.time_basis, "monotonic/pipewire-dequeue");
         assert_eq!((frame.width, frame.height), (1, 1));
         assert_eq!(frame.pixels, [76]);
         // SAFETY: the chunk remains owned by this test; its resized view

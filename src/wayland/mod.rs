@@ -272,7 +272,7 @@ pub async fn measure(
     roi: Option<Roi>,
     settings: &benchmark::Settings,
     samples: &mut Vec<Sample>,
-    backend: &mut Option<&'static str>,
+    backends: &mut crate::session::Backends,
     measured_roi: &mut Option<Roi>,
     interaction: &Interaction,
     mut cancel: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -292,7 +292,7 @@ pub async fn measure(
             initialized = setup => initialized?,
         };
         pin_mut!(closed);
-        *backend = Some(input.name());
+        backends.input = Some(input.name());
         let start = Instant::now();
         let run = async {
             interaction.confirm(settings.countdown).await?;
@@ -313,6 +313,10 @@ pub async fn measure(
             stopped = cancelled(&mut cancel) => stopped,
             result = run => result,
         };
+        if let Some(info) = capture.buffer_info() {
+            backends.memory_type = Some(info.memory_type);
+            backends.time_basis = info.time_basis;
+        }
         interaction.finish_capture(&capture);
         let release = input.release().await;
         result.and(release)
@@ -322,7 +326,7 @@ pub async fn measure(
     result
 }
 
-pub async fn probe(duration: Option<Duration>) -> Result<Arc<Frame>> {
+pub async fn probe(duration: Option<Duration>, compare: bool) -> Result<Arc<Frame>> {
     let screen = Screencast::new()
         .await
         .context("ScreenCast portal unavailable")?;
@@ -340,11 +344,33 @@ pub async fn probe(duration: Option<Duration>) -> Result<Arc<Frame>> {
         let [stream] = granted.streams() else {
             bail!("select exactly one display to capture");
         };
-        let fd = screen
-            .open_pipe_wire_remote(&session)
-            .await
-            .context("open authorized PipeWire remote")?;
-        let mut capture = capture::start(fd, stream.pipe_wire_node_id(), None)?;
+        let node = stream.pipe_wire_node_id();
+        let open_remote = || async {
+            screen.open_pipe_wire_remote(&session).await.context("open authorized PipeWire remote")
+        };
+        if compare {
+            let duration = duration.unwrap_or(Duration::from_secs(3));
+            println!("Using the same display for {:.1} s per method. Keep the display visibly changing during both runs.", duration.as_secs_f64());
+            let run = |mode| async move {
+                let mut capture = capture::start_with_mode(open_remote().await?, node, None, mode)?;
+                let (_, frame) = capture.frame(None, Duration::from_secs(5)).await?;
+                let stats = crate::capture::trace(&mut capture, duration, true).await?;
+                Ok::<_, anyhow::Error>((frame, stats))
+            };
+            println!("\nLinear DMA-BUF");
+            let dma = run(capture::Mode::DmaBuf).await;
+            if let Err(error) = &dma {
+                println!("Linear DMA-BUF comparison unavailable: {error:#}");
+            }
+            println!("\nShared memory");
+            let (frame, shared) = run(capture::Mode::SharedMemory).await.context("probe shared memory")?;
+            if let Ok((_, dma)) = dma {
+                crate::capture::ProbeStats::compare(("Linear DMA-BUF", &dma), ("Shared memory", &shared));
+            }
+            return Ok(frame);
+        }
+        let fd = open_remote().await?;
+        let mut capture = capture::start(fd, node, None)?;
         let (_, frame) = capture.frame(None, Duration::from_secs(5)).await?;
         if let Some(duration) = duration {
             crate::capture::trace(&mut capture, duration, true).await?;

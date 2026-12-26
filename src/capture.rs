@@ -26,6 +26,15 @@ struct State {
     calibrated: bool,
     sequence: u64,
     error: Option<String>,
+    #[cfg(target_os = "linux")]
+    buffer_info: Option<BufferInfo>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub struct BufferInfo {
+    pub memory_type: &'static str,
+    pub time_basis: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -38,6 +47,7 @@ pub struct Capture {
     state: Arc<Mutex<State>>,
     changed: watch::Receiver<()>,
     worker: Option<std::thread::JoinHandle<()>>,
+    change_driven: bool,
 }
 
 #[derive(Clone)]
@@ -47,6 +57,11 @@ pub struct FrameSource {
 }
 
 impl FrameSource {
+    #[cfg(target_os = "linux")]
+    pub fn set_buffer_info(&self, info: BufferInfo) {
+        self.state.lock().unwrap().buffer_info = Some(info);
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub fn roi(&self) -> Option<Roi> {
         self.state.lock().unwrap().roi
@@ -140,7 +155,22 @@ impl Capture {
             state,
             changed,
             worker: Some(worker),
+            change_driven: false,
         })
+    }
+
+    pub fn with_change_driven(mut self) -> Self {
+        self.change_driven = true;
+        self
+    }
+
+    pub fn is_change_driven(&self) -> bool {
+        self.change_driven
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn buffer_info(&self) -> Option<BufferInfo> {
+        self.state.lock().unwrap().buffer_info
     }
 
     pub fn narrow(&mut self, region: Roi) -> Result<Roi> {
@@ -247,9 +277,12 @@ impl Drop for Capture {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) async fn trace(capture: &mut Capture, duration: Duration, pipewire: bool) -> Result<()> {
-    // Keep the negotiated monitor stream and copy only a pixel for the timing probe.
+pub(crate) async fn trace(
+    capture: &mut Capture,
+    duration: Duration,
+    pipewire: bool,
+) -> Result<ProbeStats> {
+    // Keep the selected monitor and copy only a pixel for the timing probe.
     capture.narrow(Roi {
         x: 0,
         y: 0,
@@ -257,7 +290,10 @@ pub(crate) async fn trace(capture: &mut Capture, duration: Duration, pipewire: b
         height: 1,
     })?;
     let (mut sequence, first) = capture.frame(None, Duration::ZERO).await?;
-    let deadline = tokio::time::Instant::now() + duration;
+    let start = tokio::time::Instant::now();
+    let deadline = start + duration;
+    let mut previous_at = None;
+    let mut previous_pts = None;
     let mut observed = Vec::new();
     let mut source_gaps = Vec::new();
     let mut pts_to_dequeue = Vec::new();
@@ -285,55 +321,149 @@ pub(crate) async fn trace(capture: &mut Capture, duration: Duration, pipewire: b
         }
         sequence = index;
         dropped = frame.dropped;
+        if frame.at < start.into_std() {
+            continue;
+        }
         reads.push(frame.read_ns as f64 / 1_000_000.0);
-        if let Some(gap) = frame.gap_ns {
-            observed.push(gap as f64 / 1_000_000.0);
+        // The first frame's backend gap can include the full-screen snapshot.
+        if let Some(previous) = previous_at.replace(frame.at) {
+            observed.push(frame.at.duration_since(previous).as_secs_f64() * 1000.0);
         }
         if let Some(timing) = frame.source_timing {
-            if let Some(gap) = timing.gap_ns {
+            if let (Some(previous), Some(gap)) = (previous_pts, timing.gap_ns)
+                && timing.pts_ns.checked_sub_unsigned(gap) == Some(previous)
+            {
                 source_gaps.push(gap as f64 / 1_000_000.0);
             }
             pts_to_dequeue.push(
                 timing.dequeue_monotonic_ns.saturating_sub(timing.pts_ns) as f64 / 1_000_000.0,
             );
         }
+        previous_pts = frame.source_timing.map(|timing| timing.pts_ns);
     }
 
     println!(
         "Received {} frames in {:.1} s ({:.1} FPS)",
-        observed.len(),
+        reads.len(),
         duration.as_secs_f64(),
-        observed.len() as f64 / duration.as_secs_f64()
+        reads.len() as f64 / duration.as_secs_f64()
     );
-    print_timing("Frame-ready intervals", &mut observed);
-    print_timing("Frame read", &mut reads);
+    let stats = ProbeStats::new(
+        duration,
+        reads.len(),
+        &mut observed,
+        &mut reads,
+        &mut source_gaps,
+    );
+    print_timing("Frame-ready intervals", stats.frame_interval);
+    print_timing("Frame read", stats.read);
     if pipewire {
         println!(
             "PipeWire sequence gaps or invalid frames: {}",
             dropped.saturating_sub(first.dropped)
         );
-        print_timing("PipeWire source PTS intervals", &mut source_gaps);
+        print_timing("PipeWire source PTS intervals", stats.source_interval);
         print_timing(
             "Dequeue clock minus source PTS (same clock required)",
-            &mut pts_to_dequeue,
+            Timing::summary(&mut pts_to_dequeue),
         );
     }
-    Ok(())
+    Ok(stats)
 }
 
-#[cfg(target_os = "linux")]
-fn print_timing(label: &str, values: &mut [f64]) {
-    if values.is_empty() {
+pub(crate) struct ProbeStats {
+    fps: f64,
+    frame_interval: Option<Timing>,
+    read: Option<Timing>,
+    source_interval: Option<Timing>,
+}
+
+impl ProbeStats {
+    pub fn new(
+        duration: Duration,
+        frames: usize,
+        intervals: &mut [f64],
+        reads: &mut [f64],
+        source_intervals: &mut [f64],
+    ) -> Self {
+        Self {
+            fps: frames as f64 / duration.as_secs_f64(),
+            frame_interval: Timing::summary(intervals),
+            read: Timing::summary(reads),
+            source_interval: Timing::summary(source_intervals),
+        }
+    }
+
+    pub fn compare(first: (&str, &Self), second: (&str, &Self)) {
+        let (first_name, first) = first;
+        let (second_name, second) = second;
+        println!();
+        println!(
+            "{:<37} {:>18} {:>18}",
+            "Capture comparison", first_name, second_name
+        );
+        println!(
+            "{:<37} {:>18.1} {:>18.1}",
+            "Frames per second", first.fps, second.fps
+        );
+        for (label, left, right) in [
+            (
+                "Frame interval",
+                first.frame_interval,
+                second.frame_interval,
+            ),
+            ("Read time", first.read, second.read),
+            (
+                "Source PTS interval",
+                first.source_interval,
+                second.source_interval,
+            ),
+        ] {
+            if left.is_some() || right.is_some() {
+                let display = |value: Option<Timing>| {
+                    value.map_or_else(
+                        || "—".to_owned(),
+                        |value| format!("{:.2} / {:.2}", value.mean, value.p95),
+                    )
+                };
+                println!(
+                    "{:<37} {:>18} {:>18}",
+                    format!("{label} (ms, mean/P95)"),
+                    display(left),
+                    display(right)
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Timing {
+    mean: f64,
+    p95: f64,
+    count: usize,
+}
+
+impl Timing {
+    pub fn summary(values: &mut [f64]) -> Option<Self> {
+        if values.is_empty() {
+            return None;
+        }
+        values.sort_by(f64::total_cmp);
+        Some(Self {
+            mean: values.iter().sum::<f64>() / values.len() as f64,
+            p95: values[(values.len() * 95).div_ceil(100) - 1],
+            count: values.len(),
+        })
+    }
+}
+
+pub(crate) fn print_timing(label: &str, timing: Option<Timing>) {
+    let Some(Timing { mean, p95, count }) = timing else {
         println!("{label}: unavailable");
         return;
-    }
-    values.sort_by(f64::total_cmp);
-    let average = values.iter().sum::<f64>() / values.len() as f64;
-    let p95 = values[(values.len() * 95).div_ceil(100) - 1];
-    println!(
-        "{label}: mean {average:.2} ms, P95 {p95:.2} ms ({} readings)",
-        values.len()
-    );
+    };
+    println!("{label}: mean {mean:.2} ms, P95 {p95:.2} ms ({count} readings)");
 }
 
 pub fn luma(red: u8, green: u8, blue: u8) -> u8 {
@@ -344,6 +474,58 @@ pub fn luma(red: u8, green: u8, blue: u8) -> u8 {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[tokio::test]
+    async fn probe_excludes_gaps_before_the_first_in_window_frame() -> Result<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut capture = Capture::start("probe-intervals", None, move |source| {
+            let _ = send.send(source);
+            Ok(())
+        })?;
+        let source = receive.await?;
+        let mut frame = Frame {
+            width: 1,
+            height: 1,
+            pixels: vec![0],
+            at: Instant::now() - Duration::from_millis(500),
+            gap_ns: None,
+            read_ns: 1000,
+            dropped: 0,
+            screen_refresh_hz: None,
+            source_timing: None,
+        };
+        source.publish(None, frame.clone());
+        let publish = async {
+            let first = Instant::now();
+            for i in 0..3 {
+                frame.at = first + Duration::from_millis(10 * i);
+                frame.gap_ns = Some(if i == 0 { 500_000_000 } else { 10_000_000 });
+                frame.source_timing = Some(crate::vision::SourceTiming {
+                    pts_ns: 500_000_000 + i as i64 * 10_000_000,
+                    gap_ns: frame.gap_ns,
+                    dequeue_monotonic_ns: 501_000_000 + i as i64 * 10_000_000,
+                });
+                source.publish(source.roi(), frame.clone());
+            }
+            // A fourth frame beyond the deadline ends the probe immediately.
+            frame.at = first + Duration::from_secs(1);
+            source.publish(source.roi(), frame);
+        };
+        let (stats, ()) = tokio::join!(
+            biased;
+            trace(&mut capture, Duration::from_millis(100), true),
+            publish,
+        );
+        let stats = stats?;
+        assert_eq!(stats.fps, 30.0);
+        for timing in [stats.frame_interval, stats.source_interval] {
+            let timing = timing.unwrap();
+            assert_eq!(timing.count, 2);
+            assert_eq!(timing.mean, 10.0);
+            assert_eq!(timing.p95, 10.0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn recycles_only_unshared_frames_and_discards_full_screen_buffers_after_narrowing() {
@@ -357,6 +539,7 @@ mod tests {
             state,
             changed,
             worker: None,
+            change_driven: false,
         };
         let roi = Roi {
             x: 0,

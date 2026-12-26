@@ -2,10 +2,11 @@ use crate::vision::Roi;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
+use tempfile::NamedTempFile;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,9 +83,11 @@ impl Summary {
 #[derive(Serialize)]
 pub struct Metadata {
     pub schema_version: u32,
+    pub typometer_version: &'static str,
     pub platform: &'static str,
     pub desktop: Option<String>,
     pub capture_backend: &'static str,
+    pub memory_type: Option<&'static str>,
     pub input_backend: Option<&'static str>,
     pub time_basis: &'static str,
     pub requested_samples: usize,
@@ -92,6 +95,7 @@ pub struct Metadata {
     pub interval_ms: u64,
     pub timeout_ms: u64,
     pub batch_size: usize,
+    pub auto_cleanup: bool,
     pub roi: Option<Roi>,
     pub requested_roi: Option<Roi>,
     pub error: Option<String>,
@@ -99,9 +103,18 @@ pub struct Metadata {
 }
 
 pub struct Output {
-    csv: File,
-    json: File,
+    csv: NamedTempFile,
+    json: NamedTempFile,
     csv_path: PathBuf,
+}
+
+fn path_occupied(path: &Path) -> std::io::Result<bool> {
+    // A dangling symlink also prevents a no-clobber publish.
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 impl Output {
@@ -113,7 +126,7 @@ impl Output {
         let stem = path
             .file_stem()
             .context("output filename is missing a stem")?;
-        let open = |name: &Path| OpenOptions::new().create_new(true).write(true).open(name);
+        let directory = path.parent().context("missing output directory")?;
         for suffix in 0..10_000 {
             let csv_path = if suffix == 0 {
                 path.to_owned()
@@ -122,32 +135,31 @@ impl Output {
                 name.push(format!("-{suffix}.csv"));
                 path.with_file_name(name)
             };
-            let json_path = csv_path.with_extension("json");
-            let csv = match open(&csv_path) {
+            // A deterministic, exclusively created staging file reserves the pair
+            // for this run without exposing an empty CSV or JSON file.
+            let mut prefix = std::ffi::OsString::from(".");
+            prefix.push(csv_path.file_stem().context("missing output filename")?);
+            let csv = match tempfile::Builder::new()
+                .prefix(&prefix)
+                .rand_bytes(0)
+                .suffix(".tmp")
+                .tempfile_in(directory)
+            {
                 Ok(csv) => csv,
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
                 Err(error) => {
-                    return Err(error).with_context(|| format!("create {}", csv_path.display()));
+                    return Err(error).with_context(|| format!("stage {}", csv_path.display()));
                 }
             };
-            match open(&json_path) {
-                Ok(json) => {
-                    return Ok(Self {
-                        csv,
-                        json,
-                        csv_path,
-                    });
-                }
-                Err(error) => {
-                    drop(csv);
-                    fs::remove_file(&csv_path)
-                        .with_context(|| format!("remove unused {}", csv_path.display()))?;
-                    if error.kind() != ErrorKind::AlreadyExists {
-                        return Err(error)
-                            .with_context(|| format!("create {}", json_path.display()));
-                    }
-                }
+            if path_occupied(&csv_path)? || path_occupied(&csv_path.with_extension("json"))? {
+                continue;
             }
+            let json = NamedTempFile::new_in(directory)?;
+            return Ok(Self {
+                csv,
+                json,
+                csv_path,
+            });
         }
         anyhow::bail!(
             "could not find an available output filename for {}",
@@ -159,9 +171,29 @@ impl Output {
         &self.csv_path
     }
 
-    pub fn write(self, samples: &[Sample], metadata: &Metadata) -> Result<()> {
-        write_samples(self.csv, samples)?;
-        serde_json::to_writer_pretty(self.json, metadata)?;
+    pub fn write(mut self, samples: &[Sample], metadata: &Metadata) -> Result<()> {
+        write_samples(&mut self.csv, samples)?;
+        serde_json::to_writer_pretty(&mut self.json, metadata)?;
+        self.csv.as_file().sync_all()?;
+        self.json.as_file().sync_all()?;
+        self.publish()
+    }
+
+    fn publish(self) -> Result<()> {
+        let json_path = self.csv_path.with_extension("json");
+        // Publish the CSV last so readers can open its metadata immediately.
+        self.json
+            .persist_noclobber(&json_path)
+            .with_context(|| format!("save {}", json_path.display()))?;
+        if let Err(error) = self.csv.persist_noclobber(&self.csv_path) {
+            fs::remove_file(&json_path).with_context(|| {
+                format!(
+                    "could not save CSV ({error}) or roll back {}",
+                    json_path.display()
+                )
+            })?;
+            return Err(error).with_context(|| format!("save {}", self.csv_path.display()));
+        }
         Ok(())
     }
 }
@@ -221,6 +253,26 @@ mod tests {
         assert!(!directory.join("results-1.csv").exists());
         drop((first, second));
         fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rolls_back_if_either_destination_is_created_during_measurement() -> Result<()> {
+        for extension in ["csv", "json"] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("results.csv");
+            let mut output = Output::create(&path)?;
+            assert!(!path.exists());
+            assert!(!path.with_extension("json").exists());
+            output.csv.write_all(b"sample_index")?;
+            output.json.write_all(b"{}")?;
+
+            let existing = path.with_extension(extension);
+            fs::write(&existing, "concurrent writer")?;
+            assert!(output.publish().is_err());
+            assert_eq!(fs::read_to_string(&existing)?, "concurrent writer");
+            assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        }
         Ok(())
     }
 
